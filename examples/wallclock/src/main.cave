@@ -1,0 +1,48 @@
+// wallclock (optional): give a logger the wall-clock time through SQLite.
+//
+// Cave has no wall-clock function, so lignite stamps records with uptime
+// until the program calls `set_unix_time` once. Where the system SQLite
+// library is available, an in-memory database can tell the time:
+// `julianday('now')` is the current UTC time as a Julian day number. This
+// is a workaround, not part of lignite: the precision is that of SQLite's
+// clock (milliseconds), and the program must link libsqlite3.
+//
+//     wallclock
+//
+// Prints two records on standard error: one with uptime, one with an
+// RFC 3339 timestamp. Exits 1 if SQLite cannot give the time.
+use lignite::Format
+
+// Unix time in milliseconds from SQLite, or -1.
+fn sqlite_unix_ms() -> i64 {
+    let path = ":memory:"
+    match sqlite::open(&path) {
+        Ok(db) => {
+            var ms: i64 = -1
+            let sql = "SELECT CAST(round((julianday('now') - 2440587.5) * 86400000.0) AS INTEGER)"
+            match sqlite::prepare(&db, &sql) {
+                Ok(st) => {
+                    if sqlite::step(&st) == sqlite::row() { ms = sqlite::column_int(&st, 0) }
+                    let f = sqlite::finalize(st)
+                }
+                Err(e) => { }
+            }
+            let c = sqlite::close(db)
+            return ms
+        }
+        Err(e) => { return -1 }
+    }
+}
+
+fn main() -> i32 {
+    var log = lignite::logger_with(lignite::sink_fd(2, Format::Logfmt))
+    lignite::info(&mut log, "before set_unix_time: uptime stamps")
+    let now = sqlite_unix_ms()
+    if now < 0 {
+        lignite::error(&mut log, "SQLite could not tell the time")
+        return 1
+    }
+    lignite::set_unix_time(&mut log, now)
+    lignite::info(&mut log, "after set_unix_time: RFC 3339 UTC stamps")
+    return 0
+}

@@ -1,0 +1,3998 @@
+// Lignite — structured logging and metrics for Cave programs.
+//
+// A program creates a `Logger` value and passes it by `&mut` to whatever
+// logs (Cave has no globals, so there is no global logger). A logger owns
+// its sinks, its context fields and a few reusable scratch records.
+//
+//   - Plain messages: `lignite::info(&mut log, "listening")`.
+//   - Records with fields: `let e = lignite::event(&mut log, Level::Info,
+//     "request")`, then `lignite::str(&mut log, e, "path", "/")`,
+//     `lignite::int(&mut log, e, "status", 200)`, and
+//     `lignite::emit(&mut log, e)`. An `Event` is a small copyable handle to
+//     a scratch record inside the logger, which `emit` hands back for reuse.
+//     When the level is disabled the handle is off and every call on it
+//     returns at once.
+//   - Context: `with_str` and friends attach fields to every record;
+//     `scope_begin`/`scope_named`/`scope_end` save and restore them.
+//   - Formats are pure functions from a `Record` to bytes: `format_json`,
+//     `format_logfmt`, `format_console`, `format_template`. `parse_json` and
+//     `parse_logfmt` read lignite's own output back into a `Record`.
+//   - Sinks: a file descriptor, a file with size-based rotation, an
+//     in-memory ring ("flight recorder"), a capture sink for tests, and a
+//     null sink. A logger fans out to any number of sinks, each with its own
+//     level and format.
+//   - Controls: sampling (`event_sampled`) and token-bucket rate limits
+//     (`event_limited`) per key with suppression counts, per-component
+//     levels from a spec string (`info,db=debug`), redaction, size limits.
+//   - Metrics: counters, gauges and histograms with labels in a `Metrics`
+//     value, with Prometheus text exposition (`format_prometheus`).
+//
+// Rules that hold for every function here:
+//   - No input makes a function trap: huge messages, NUL bytes, invalid
+//     UTF-8, bad handles and bad ids are all handled.
+//   - A write failure is counted in the sink's `SinkStats` and never stops
+//     the program.
+//   - Cave is single-threaded, so there is no locking and none is needed.
+//   - There is no exit hook. Call `lignite::close(&mut log)` (or `flush`)
+//     before `main` returns and before `proc::fork`: a child would otherwise
+//     write the parent's buffered bytes a second time.
+//
+// Time: Cave has no wall clock. A record carries the uptime of the logger
+// (`+12.345s`) from the monotonic clock until the program gives the logger
+// the wall-clock time once with `set_unix_time`; from then on records carry
+// RFC 3339 UTC timestamps advanced by the monotonic clock.
+
+use std::Option
+use std::Result
+use std::Map
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// A severity level, lowest first; `Off` is only a threshold and never the level of a record.
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+    Off,
+}
+
+/// An output format for a sink: JSON Lines, logfmt, the human console format, or the sink's line template.
+pub enum Format {
+    Json,
+    Logfmt,
+    Console,
+    Template,
+}
+
+/// The type of a field value.
+///   - `Str`: text (bytes shown as UTF-8; invalid sequences become U+FFFD);
+///   - `Bytes`: binary data, shown as lowercase hex;
+///   - `Int`: an `i64`; `Float`: an `f64`; `Bool`: `true`/`false`;
+///   - `Duration`: milliseconds, shown as seconds (`1.234s`; a JSON number);
+///   - `Error`: error text (as `Str`, red in the coloured console format);
+///   - `Redacted`: a value that was removed; shown as `***`.
+pub enum Kind {
+    Str,
+    Bytes,
+    Int,
+    Float,
+    Bool,
+    Duration,
+    Error,
+    Redacted,
+}
+
+/// One field of a record: its kind, the key at `data[ks:ke]`, a text value at `data[vs:ve]`, and the number in `i` or `f`.
+/// `i` holds an `Int`, a `Bool` (0 or 1), a `Duration` in milliseconds, or
+/// for `Bytes` the count of bytes cut off by the value size limit.
+pub struct Field {
+    kind: Kind,
+    ks: i32,
+    ke: i32,
+    vs: i32,
+    ve: i32,
+    i: i64,
+    f: f64,
+}
+
+/// A log record: level, time, message, logger name and ordered fields.
+///   - `time_kind` is 0 (no time), 1 (`time_ms` is uptime in milliseconds)
+///     or 2 (`time_ms` is Unix time in milliseconds);
+///   - `data` holds the bytes of every key and text value; `fields` point
+///     into it;
+///   - `dropped` counts fields refused by the limits `max_value` (bytes of
+///     one value or of the message), `max_fields` and `max_data`.
+pub struct Record {
+    level: Level,
+    time_kind: i32,
+    time_ms: i64,
+    msg: bytes,
+    name: bytes,
+    data: bytes,
+    fields: [Field],
+    dropped: i32,
+    max_value: i32,
+    max_fields: i32,
+    max_data: i32,
+}
+
+/// A calendar date in the proleptic Gregorian calendar.
+pub struct Civil {
+    year: i64,
+    month: i32,
+    day: i32,
+}
+
+/// Why a line could not be parsed: it is blank, or the byte at the given offset is not valid there.
+pub enum ParseError {
+    Empty,
+    Syntax(i32),
+}
+
+/// Why a level spec was rejected: the item starting at the offset names no level, or has an empty component name.
+pub enum SpecError {
+    BadLevel(i32),
+    EmptyName(i32),
+}
+
+/// The time source of a logger, as plain data.
+///   - `manual`: when true the monotonic time is `manual_ms`, set by the
+///     program (`clock_manual`, `clock_advance`); otherwise it is
+///     `net::monotonic_millis()`;
+///   - `start_ms`: the monotonic time when the logger was made (uptime 0);
+///   - `has_unix`, `unix_base`: after `set_unix_time`, Unix time in
+///     milliseconds is `unix_base` plus the monotonic time.
+pub struct Clock {
+    manual: bool,
+    manual_ms: i64,
+    start_ms: i64,
+    has_unix: bool,
+    unix_base: i64,
+}
+
+/// A handle to a record being built inside a logger; `on` is false when the level is disabled.
+pub struct Event {
+    on: bool,
+    slot: i32,
+    id: i32,
+}
+
+/// Counters of one sink.
+///   - `records`: records accepted (at or above the sink's level);
+///   - `bytes`: bytes written to the descriptor;
+///   - `write_errors`: failed writes and failed opens;
+///   - `dropped`: records lost to a write error or a full pending buffer;
+///   - `blocked`: flushes that stopped early because the descriptor would
+///     block (the rest stays buffered);
+///   - `rotations`, `rotate_errors`: file rotations done and failed.
+pub struct SinkStats {
+    records: i64,
+    bytes: i64,
+    write_errors: i64,
+    dropped: i64,
+    blocked: i64,
+    rotations: i64,
+    rotate_errors: i64,
+}
+
+/// A destination for records. Make one with a `sink_*` function, adjust it, then hand it to `add_sink`.
+/// `kind` is 0 null, 1 descriptor, 2 file, 3 ring, 4 capture.
+pub struct Sink {
+    kind: i32,
+    format: Format,
+    color: bool,
+    template: bytes,
+    min_rank: i32,
+    flush_rank: i32,
+    fd: i32,
+    buf: bytes,
+    buf_records: i64,
+    stalled: bool,
+    buf_limit: i32,
+    pending_limit: i32,
+    path: bytes,
+    max_size: i64,
+    keep: i32,
+    size: i64,
+    rotate_after: i64,
+    lines: [bytes],
+    ring_cap: i32,
+    ring_head: i32,
+    trigger_rank: i32,
+    dump_fd: i32,
+    records: [Record],
+    stats: SinkStats,
+}
+
+/// A per-component level rule from a level spec.
+pub struct Rule {
+    name: bytes,
+    rank: i32,
+}
+
+/// A saved context, restored by `scope_end`.
+pub struct Scope {
+    nfields: i32,
+    ndata: i32,
+    name: bytes,
+    rank: i32,
+}
+
+/// A scratch record inside a logger.
+pub struct Slot {
+    id: i32,
+    busy: bool,
+    rank: i32,
+    version: i64,
+    rec: Record,
+}
+
+/// The state of one sampling or rate-limiting key.
+///   - `seen`: records offered with this key;
+///   - `suppressed`: records held back since the last one let through;
+///   - `total`: records held back in all;
+///   - `tokens`: a rate limit's bucket, in thousandths of a record;
+///   - `last_ms`: the monotonic time the bucket was last filled;
+///   - `started`: whether the bucket has been filled once.
+pub struct Sampler {
+    seen: i64,
+    suppressed: i64,
+    total: i64,
+    tokens: i64,
+    last_ms: i64,
+    started: bool,
+}
+
+/// A logger: threshold, component name, context fields, sinks, clock and controls.
+/// Read the fields freely; change them through the functions.
+pub struct Logger {
+    rank: i32,
+    default_rank: i32,
+    rules: [Rule],
+    name: bytes,
+    ctx: Record,
+    scopes: [Scope],
+    version: i64,
+    slots: [Slot],
+    next_id: i32,
+    sinks: [Sink],
+    pool: [bytes],
+    clock: Clock,
+    timestamps: bool,
+    redact: [bytes],
+    max_value: i32,
+    max_fields: i32,
+    max_data: i32,
+    samplers: Map<Sampler>,
+    emitted: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Levels
+// ---------------------------------------------------------------------------
+
+/// The rank of a level: 0 for `Trace` up to 5 for `Fatal`, and 6 for `Off`.
+pub fn level_rank(level: Level) -> i32 {
+    match level {
+        Trace => { return 0 }
+        Debug => { return 1 }
+        Info => { return 2 }
+        Warn => { return 3 }
+        Error => { return 4 }
+        Fatal => { return 5 }
+        Off => { return 6 }
+    }
+}
+
+/// The level with the given rank; a rank below 0 is `Trace` and above 5 is `Off`.
+pub fn level_from_rank(rank: i32) -> Level {
+    if rank <= 0 { return Level::Trace }
+    if rank == 1 { return Level::Debug }
+    if rank == 2 { return Level::Info }
+    if rank == 3 { return Level::Warn }
+    if rank == 4 { return Level::Error }
+    if rank == 5 { return Level::Fatal }
+    return Level::Off
+}
+
+/// The lowercase name of a level: `trace`, `debug`, `info`, `warn`, `error`, `fatal` or `off`.
+pub fn level_name(level: Level) -> str {
+    match level {
+        Trace => { return "trace" }
+        Debug => { return "debug" }
+        Info => { return "info" }
+        Warn => { return "warn" }
+        Error => { return "error" }
+        Fatal => { return "fatal" }
+        Off => { return "off" }
+    }
+}
+
+fn level_upper5(level: Level) -> str {
+    match level {
+        Trace => { return "TRACE" }
+        Debug => { return "DEBUG" }
+        Info => { return "INFO " }
+        Warn => { return "WARN " }
+        Error => { return "ERROR" }
+        Fatal => { return "FATAL" }
+        Off => { return "OFF  " }
+    }
+}
+
+fn eq_ci(s: &[u8], lit: &str) -> bool {
+    if len(s) != len(lit) { return false }
+    for i in 0..len(s) {
+        if std::ascii_lower(s[i]) != lit[i] { return false }
+    }
+    return true
+}
+
+fn eq_lit(s: &[u8], lit: &str) -> bool {
+    if len(s) != len(lit) { return false }
+    for i in 0..len(s) {
+        if s[i] != lit[i] { return false }
+    }
+    return true
+}
+
+/// Parse a level name, ignoring ASCII case. Also accepts `warning`, `err`, `critical` (fatal) and `none` (off).
+pub fn parse_level(text: &[u8]) -> Option<Level> {
+    if eq_ci(text, "trace") { return Option::Some(Level::Trace) }
+    if eq_ci(text, "debug") { return Option::Some(Level::Debug) }
+    if eq_ci(text, "info") { return Option::Some(Level::Info) }
+    if eq_ci(text, "warn") { return Option::Some(Level::Warn) }
+    if eq_ci(text, "warning") { return Option::Some(Level::Warn) }
+    if eq_ci(text, "error") { return Option::Some(Level::Error) }
+    if eq_ci(text, "err") { return Option::Some(Level::Error) }
+    if eq_ci(text, "fatal") { return Option::Some(Level::Fatal) }
+    if eq_ci(text, "critical") { return Option::Some(Level::Fatal) }
+    if eq_ci(text, "off") { return Option::Some(Level::Off) }
+    if eq_ci(text, "none") { return Option::Some(Level::Off) }
+    return Option::None
+}
+
+fn parse_rank(text: &[u8]) -> i32 {
+    match parse_level(text) {
+        Some(l) => { return level_rank(l) }
+        None => { return -1 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+fn hex_digit(v: i32) -> u8 {
+    if v < 10 { return (48 + v) as u8 }
+    return (87 + v) as u8
+}
+
+fn clear(b: &mut bytes) {
+    let n = len(b)
+    if n > 0 {
+        let ok = std::discard_prefix(b, n)
+    }
+}
+
+/// The length (1 to 4) of the well-formed UTF-8 sequence at `text[at]`, or minus the number of bytes to replace by one U+FFFD.
+/// The rule is the Unicode "maximal subpart" practice, as in the WHATWG
+/// decoder and Python's `errors="replace"`: an ill-formed sequence is
+/// replaced up to, not including, the first byte that cannot continue it.
+/// `at` must be a valid index.
+pub fn utf8_step(text: &[u8], at: i32) -> i32 {
+    let n = len(text)
+    if at < 0 || at >= n { return -1 }
+    let b0 = text[at]
+    if b0 < 128 { return 1 }
+    if b0 < 194 { return -1 }
+    if b0 < 224 {
+        if at + 1 < n && text[at + 1] >= 128 && text[at + 1] < 192 { return 2 }
+        return -1
+    }
+    var lo: u8 = 128
+    var hi: u8 = 191
+    if b0 < 240 {
+        if b0 == 224 { lo = 160 }
+        if b0 == 237 { hi = 159 }
+        if at + 1 >= n || text[at + 1] < lo || text[at + 1] > hi { return -1 }
+        if at + 2 >= n || text[at + 2] < 128 || text[at + 2] > 191 { return -2 }
+        return 3
+    }
+    if b0 < 245 {
+        if b0 == 240 { lo = 144 }
+        if b0 == 244 { hi = 143 }
+        if at + 1 >= n || text[at + 1] < lo || text[at + 1] > hi { return -1 }
+        if at + 2 >= n || text[at + 2] < 128 || text[at + 2] > 191 { return -2 }
+        if at + 3 >= n || text[at + 3] < 128 || text[at + 3] > 191 { return -3 }
+        return 4
+    }
+    return -1
+}
+
+fn push_fffd(out: &mut bytes) {
+    push(out, 239)
+    push(out, 191)
+    push(out, 189)
+}
+
+/// Append `text` as UTF-8, replacing each ill-formed sequence by U+FFFD (see `utf8_step`).
+pub fn append_utf8_lossy(out: &mut bytes, text: &[u8]) {
+    let n = len(text)
+    var i = 0
+    var run = 0
+    while i < n {
+        if text[i] < 128 {
+            i += 1
+            continue
+        }
+        let k = utf8_step(text, i)
+        if k > 0 {
+            i += k
+            continue
+        }
+        if i > run { std::append_bytes(out, text[run:i]) }
+        push_fffd(out)
+        i = i - k
+        run = i
+    }
+    if n > run { std::append_bytes(out, text[run:n]) }
+}
+
+fn push_u00(out: &mut bytes, b: u8) {
+    push(out, '\\')
+    push(out, 'u')
+    push(out, '0')
+    push(out, '0')
+    push(out, hex_digit((b as i32) / 16))
+    push(out, hex_digit((b as i32) % 16))
+}
+
+// mode 0: JSON string body. mode 1: logfmt quoted body (DEL escaped too,
+// and no \b \f short forms).
+fn append_escaped(out: &mut bytes, text: &[u8], mode: i32) {
+    let n = len(text)
+    var i = 0
+    var run = 0
+    while i < n {
+        let b = text[i]
+        if b >= 32 && b < 127 && b != '"' && b != '\\' {
+            i += 1
+            continue
+        }
+        if b >= 128 {
+            let k = utf8_step(text, i)
+            if k > 0 {
+                i += k
+                continue
+            }
+            if i > run { std::append_bytes(out, text[run:i]) }
+            push_fffd(out)
+            i = i - k
+            run = i
+            continue
+        }
+        if b == 127 && mode == 0 {
+            i += 1
+            continue
+        }
+        if i > run { std::append_bytes(out, text[run:i]) }
+        if b == '"' {
+            push(out, '\\')
+            push(out, '"')
+        } else if b == '\\' {
+            push(out, '\\')
+            push(out, '\\')
+        } else if b == '\n' {
+            push(out, '\\')
+            push(out, 'n')
+        } else if b == '\r' {
+            push(out, '\\')
+            push(out, 'r')
+        } else if b == '\t' {
+            push(out, '\\')
+            push(out, 't')
+        } else if b == 8 && mode == 0 {
+            push(out, '\\')
+            push(out, 'b')
+        } else if b == 12 && mode == 0 {
+            push(out, '\\')
+            push(out, 'f')
+        } else {
+            push_u00(out, b)
+        }
+        i += 1
+        run = i
+    }
+    if n > run { std::append_bytes(out, text[run:n]) }
+}
+
+/// Append `text` as a JSON string with its quotes.
+/// `"` and `\` are escaped; `\b \f \n \r \t` use the short forms and other
+/// bytes below 0x20 become `\u00XX`; well-formed UTF-8 is copied as it is
+/// and each ill-formed sequence becomes U+FFFD (see `utf8_step`).
+pub fn append_json_string(out: &mut bytes, text: &[u8]) {
+    push(out, '"')
+    append_escaped(out, text, 0)
+    push(out, '"')
+}
+
+fn logfmt_needs_quote(text: &[u8]) -> bool {
+    let n = len(text)
+    if n == 0 { return true }
+    var i = 0
+    while i < n {
+        let b = text[i]
+        if b <= 32 || b == '"' || b == '=' || b == 127 { return true }
+        i += 1
+    }
+    return false
+}
+
+/// Append `text` as a logfmt value: bare when it can be, otherwise in double quotes.
+/// A value is quoted when it is empty or holds a space, a control byte,
+/// `"`, `=` or DEL. Inside quotes `"` and `\` take a backslash, newline,
+/// carriage return and tab are `\n \r \t`, and other control bytes are
+/// `\u00XX`. Quoted or not, each ill-formed UTF-8 sequence becomes U+FFFD
+/// (see `utf8_step`).
+pub fn append_logfmt_value(out: &mut bytes, text: &[u8]) {
+    if !logfmt_needs_quote(text) {
+        append_utf8_lossy(out, text)
+        return
+    }
+    push(out, '"')
+    append_escaped(out, text, 1)
+    push(out, '"')
+}
+
+// A key for logfmt and the console: bytes that would break the pair
+// (space and below, `=`, `"`, DEL) become `_`; an empty key is `_`.
+fn append_plain_key(out: &mut bytes, key: &[u8]) {
+    let n = len(key)
+    if n == 0 {
+        push(out, '_')
+        return
+    }
+    var i = 0
+    while i < n {
+        let b = key[i]
+        if b <= 32 || b == '"' || b == '=' || b == 127 {
+            push(out, '_')
+            i += 1
+            continue
+        }
+        if b >= 128 {
+            let k = utf8_step(key, i)
+            if k < 0 {
+                push_fffd(out)
+                i = i - k
+                continue
+            }
+            std::append_bytes(out, key[i:i + k])
+            i += k
+            continue
+        }
+        push(out, b)
+        i += 1
+    }
+}
+
+fn push_x(out: &mut bytes, b: u8) {
+    push(out, '\\')
+    push(out, 'x')
+    push(out, hex_digit((b as i32) / 16))
+    push(out, hex_digit((b as i32) % 16))
+}
+
+// Message text for people. Control bytes become `\xHH` so that a message
+// cannot drive the terminal. `multi`: a newline starts a continuation line
+// indented by four spaces; otherwise it is written as `\n`. Tabs are kept
+// when `multi`.
+fn append_message(out: &mut bytes, text: &[u8], multi: bool) {
+    let n = len(text)
+    var i = 0
+    while i < n {
+        let b = text[i]
+        if b >= 128 {
+            let k = utf8_step(text, i)
+            if k < 0 {
+                push_fffd(out)
+                i = i - k
+                continue
+            }
+            std::append_bytes(out, text[i:i + k])
+            i += k
+            continue
+        }
+        if b == '\n' {
+            if multi {
+                std::append_str(out, "\n    ")
+            } else {
+                push(out, '\\')
+                push(out, 'n')
+            }
+        } else if b == '\t' && multi {
+            push(out, b)
+        } else if b < 32 || b == 127 {
+            push_x(out, b)
+        } else {
+            push(out, b)
+        }
+        i += 1
+    }
+}
+
+fn append_hex(out: &mut bytes, data: &[u8]) {
+    for b in data {
+        push(out, hex_digit((b as i32) / 16))
+        push(out, hex_digit((b as i32) % 16))
+    }
+}
+
+fn append_padded(out: &mut bytes, value: i64, width: i32) {
+    var digits = 1
+    var t = value
+    while t >= 10 {
+        t = t / 10
+        digits += 1
+    }
+    while digits < width {
+        push(out, '0')
+        digits += 1
+    }
+    std::append_i64_decimal(out, value)
+}
+
+/// Append a float as text: the shortest digits that read back to the same value, as `std::append_f64` writes them, but faster for common values.
+/// A whole number has `.0`. NaN is `NaN` and the infinities are `+Inf` and
+/// `-Inf`.
+pub fn append_float(out: &mut bytes, x: f64) {
+    if x != x {
+        std::append_str(out, "NaN")
+        return
+    }
+    if x - x != 0.0 {
+        if x > 0.0 {
+            std::append_str(out, "+Inf")
+        } else {
+            std::append_str(out, "-Inf")
+        }
+        return
+    }
+    let a = std::fabs(x)
+    if a < 1000000000000000.0 {
+        if std::trunc(x) == x {
+            if x == 0.0 && 1.0 / x < 0.0 {
+                std::append_str(out, "-0.0")
+                return
+            }
+            std::append_i64_decimal(out, x as i64)
+            push(out, '.')
+            push(out, '0')
+            return
+        }
+        if a < 1000000000.0 && a >= 0.00001 {
+            let r = std::round(a * 1000000.0)
+            if r / 1000000.0 == a {
+                let v = r as i64
+                if x < 0.0 { push(out, '-') }
+                std::append_i64_decimal(out, v / 1000000)
+                push(out, '.')
+                var frac = v % 1000000
+                var width = 6
+                while frac % 10 == 0 && width > 1 {
+                    frac = frac / 10
+                    width -= 1
+                }
+                append_padded(out, frac, width)
+                return
+            }
+        }
+    }
+    std::append_f64(out, x)
+}
+
+// Seconds from milliseconds, exactly. `trim`: drop trailing zeros but keep
+// one decimal (`1.0`, `1.5`, `1.234`); otherwise always three decimals.
+fn append_seconds(out: &mut bytes, ms: i64, trim: bool) {
+    var whole = ms / 1000
+    var frac = ms % 1000
+    if ms < 0 {
+        push(out, '-')
+        whole = 0 - whole
+        frac = 0 - frac
+    }
+    std::append_i64_decimal(out, whole)
+    push(out, '.')
+    var width = 3
+    if trim {
+        while frac % 10 == 0 && width > 1 {
+            frac = frac / 10
+            width -= 1
+        }
+    }
+    append_padded(out, frac, width)
+}
+
+// ---------------------------------------------------------------------------
+// Civil time
+// ---------------------------------------------------------------------------
+
+/// The calendar date of a day number counted from 1970-01-01 (day 0), by Howard Hinnant's `civil_from_days`.
+/// Exact for every day whose year fits comfortably in an `i64` (beyond
+/// about ±2^50 days the arithmetic wraps; it never traps).
+pub fn civil_from_days(days: i64) -> Civil {
+    let z = days + 719468
+    var era = z / 146097
+    if z < 0 { era = (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    var m = mp + 3
+    if mp >= 10 { m = mp - 9 }
+    if m <= 2 { y = y + 1 }
+    return Civil { year: y, month: m as i32, day: d as i32 }
+}
+
+/// The day number (1970-01-01 is 0) of a calendar date, by Hinnant's `days_from_civil`. `month` is 1 to 12; the day is not checked.
+pub fn days_from_civil(year: i64, month: i32, day: i32) -> i64 {
+    var y = year
+    if month <= 2 { y = y - 1 }
+    var era = y / 400
+    if y < 0 { era = (y - 399) / 400 }
+    let yoe = y - era * 400
+    var mp = (month as i64) - 3
+    if month <= 2 { mp = (month as i64) + 9 }
+    let doy = (153 * mp + 2) / 5 + (day as i64) - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+/// Whether `year` is a leap year in the Gregorian calendar.
+pub fn is_leap_year(year: i64) -> bool {
+    if year % 4 != 0 { return false }
+    if year % 100 != 0 { return true }
+    return year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i32) -> i32 {
+    if month == 2 {
+        if is_leap_year(year) { return 29 }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    return 31
+}
+
+/// Append Unix time in milliseconds as RFC 3339 UTC with milliseconds: `2026-12-14T09:30:00.123Z`.
+/// RFC 3339 has four-digit years, so an instant before year 0000 or after
+/// year 9999 is written as the nearest representable instant.
+pub fn append_rfc3339(out: &mut bytes, unix_ms: i64) {
+    var t = unix_ms
+    if t < -62167219200000 { t = -62167219200000 }
+    if t > 253402300799999 { t = 253402300799999 }
+    var secs = t / 1000
+    var ms = t % 1000
+    if ms < 0 {
+        ms = ms + 1000
+        secs = secs - 1
+    }
+    var days = secs / 86400
+    var sod = secs % 86400
+    if sod < 0 {
+        sod = sod + 86400
+        days = days - 1
+    }
+    let c = civil_from_days(days)
+    append_padded(out, c.year, 4)
+    push(out, '-')
+    append_padded(out, c.month as i64, 2)
+    push(out, '-')
+    append_padded(out, c.day as i64, 2)
+    push(out, 'T')
+    append_padded(out, sod / 3600, 2)
+    push(out, ':')
+    append_padded(out, (sod % 3600) / 60, 2)
+    push(out, ':')
+    append_padded(out, sod % 60, 2)
+    push(out, '.')
+    append_padded(out, ms, 3)
+    push(out, 'Z')
+}
+
+// `count` decimal digits at text[at..]; -1 if any is not a digit.
+fn digits_at(text: &[u8], at: i32, count: i32) -> i64 {
+    if at < 0 || at + count > len(text) { return -1 }
+    var v: i64 = 0
+    for i in at..at + count {
+        let b = text[i]
+        if b < '0' || b > '9' { return -1 }
+        v = v * 10 + ((b - '0') as i64)
+    }
+    return v
+}
+
+/// Parse an RFC 3339 timestamp to Unix milliseconds.
+/// Accepts `YYYY-MM-DDTHH:MM:SS`, an optional fraction of any length
+/// (digits past milliseconds are dropped), and `Z` or a `+HH:MM` / `-HH:MM`
+/// offset; `t`, a space and `z` are accepted too. The date and time fields
+/// are range-checked (second 60 is accepted as a leap second and counts as
+/// the next second).
+pub fn parse_rfc3339(text: &[u8]) -> Option<i64> {
+    let n = len(text)
+    if n < 20 { return Option::None }
+    let year = digits_at(text, 0, 4)
+    let month = digits_at(text, 5, 2)
+    let day = digits_at(text, 8, 2)
+    let hour = digits_at(text, 11, 2)
+    let minute = digits_at(text, 14, 2)
+    let second = digits_at(text, 17, 2)
+    if year < 0 || month < 1 || month > 12 || day < 1 || hour < 0 || hour > 23 { return Option::None }
+    if minute < 0 || minute > 59 || second < 0 || second > 60 { return Option::None }
+    if text[4] != '-' || text[7] != '-' || text[13] != ':' || text[16] != ':' { return Option::None }
+    if text[10] != 'T' && text[10] != 't' && text[10] != ' ' { return Option::None }
+    if day > (days_in_month(year, month as i32) as i64) { return Option::None }
+    var i = 19
+    var ms: i64 = 0
+    if text[i] == '.' {
+        i += 1
+        var count = 0
+        while i < n && text[i] >= '0' && text[i] <= '9' {
+            if count < 3 { ms = ms * 10 + ((text[i] - '0') as i64) }
+            count += 1
+            i += 1
+        }
+        if count == 0 { return Option::None }
+        while count < 3 {
+            ms = ms * 10
+            count += 1
+        }
+    }
+    if i >= n { return Option::None }
+    var offset: i64 = 0
+    if text[i] == 'Z' || text[i] == 'z' {
+        if i + 1 != n { return Option::None }
+    } else if text[i] == '+' || text[i] == '-' {
+        if i + 6 != n || text[i + 3] != ':' { return Option::None }
+        let oh = digits_at(text, i + 1, 2)
+        let om = digits_at(text, i + 4, 2)
+        if oh < 0 || oh > 23 || om < 0 || om > 59 { return Option::None }
+        offset = (oh * 60 + om) * 60000
+        if text[i] == '-' { offset = 0 - offset }
+    } else {
+        return Option::None
+    }
+    let days = days_from_civil(year, month as i32, day as i32)
+    let total = ((days * 24 + hour) * 60 + minute) * 60 + second
+    return Option::Some(total * 1000 + ms - offset)
+}
+
+fn append_time(out: &mut bytes, r: &Record) {
+    if r.time_kind == 2 {
+        append_rfc3339(out, r.time_ms)
+    } else {
+        if r.time_ms >= 0 { push(out, '+') }
+        append_seconds(out, r.time_ms, false)
+        push(out, 's')
+    }
+}
+
+// `+12.345s` / `-0.500s` to milliseconds.
+fn parse_uptime(text: &[u8]) -> Option<i64> {
+    let n = len(text)
+    if n < 7 || text[n - 1] != 's' || text[n - 5] != '.' { return Option::None }
+    if text[0] != '+' && text[0] != '-' { return Option::None }
+    if n - 6 > 15 { return Option::None }
+    let whole = digits_at(text, 1, n - 6)
+    let frac = digits_at(text, n - 4, 3)
+    if whole < 0 || frac < 0 { return Option::None }
+    var ms = whole * 1000 + frac
+    if text[0] == '-' { ms = 0 - ms }
+    return Option::Some(ms)
+}
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+/// An empty record at `level` with no time, the default limits (8192 bytes a value, 64 fields, 65536 bytes of data) and the given message.
+pub fn record_new(level: Level, msg: &str) -> Record {
+    var r = Record {
+        level: level,
+        time_kind: 0,
+        time_ms: 0,
+        msg: seq_new(),
+        name: seq_new(),
+        data: seq_new(),
+        fields: seq_new(),
+        dropped: 0,
+        max_value: 8192,
+        max_fields: 64,
+        max_data: 65536,
+    }
+    put_text_str(&mut r.msg, msg, 8192)
+    return r
+}
+
+/// Replace the message of a record (cut to the record's value limit, with a marker).
+pub fn record_set_msg(r: &mut Record, msg: &[u8]) {
+    clear(&mut r.msg)
+    let limit = r.max_value
+    put_text(&mut r.msg, msg, limit, false)
+}
+
+/// Replace the logger name of a record.
+pub fn record_set_name(r: &mut Record, name: &[u8]) {
+    clear(&mut r.name)
+    let limit = r.max_value
+    put_text(&mut r.name, name, limit, false)
+}
+
+/// Set the time of a record: `kind` 0 none, 1 uptime in milliseconds, 2 Unix time in milliseconds.
+pub fn record_set_time(r: &mut Record, kind: i32, ms: i64) {
+    if kind < 0 || kind > 2 {
+        r.time_kind = 0
+    } else {
+        r.time_kind = kind
+    }
+    r.time_ms = ms
+}
+
+/// An independent copy of a record.
+pub fn record_clone(r: &Record) -> Record {
+    var c = Record {
+        level: r.level,
+        time_kind: r.time_kind,
+        time_ms: r.time_ms,
+        msg: std::clone_bytes(&r.msg),
+        name: std::clone_bytes(&r.name),
+        data: std::clone_bytes(&r.data),
+        fields: seq_new(),
+        dropped: r.dropped,
+        max_value: r.max_value,
+        max_fields: r.max_fields,
+        max_data: r.max_data,
+    }
+    for f in &r.fields {
+        push(c.fields, *f)
+    }
+    return c
+}
+
+fn record_reset(r: &mut Record) {
+    clear(&mut r.msg)
+    clear(&mut r.name)
+    clear(&mut r.data)
+    while len(r.fields) > 0 {
+        let x = pop(r.fields)
+    }
+    r.dropped = 0
+    r.time_kind = 0
+    r.time_ms = 0
+}
+
+fn append_trunc_marker(out: &mut bytes, omitted: i32) {
+    std::append_str(out, "...[+")
+    std::append_i64_decimal(out, omitted as i64)
+    std::append_str(out, " bytes]")
+}
+
+// Append `text`, cut to `limit` bytes with a marker. Unless `raw`, the cut
+// does not split a UTF-8 sequence.
+fn put_text(out: &mut bytes, text: &[u8], limit: i32, raw: bool) {
+    let n = len(text)
+    if n <= limit {
+        std::append_bytes(out, text)
+        return
+    }
+    var cut = limit
+    if cut < 0 { cut = 0 }
+    if !raw {
+        var back = 0
+        while cut > 0 && back < 3 && text[cut] >= 128 && text[cut] < 192 {
+            cut -= 1
+            back += 1
+        }
+    }
+    std::append_bytes(out, text[0:cut])
+    append_trunc_marker(out, n - cut)
+}
+
+fn put_text_str(out: &mut bytes, text: &str, limit: i32) {
+    let n = len(text)
+    if n <= limit {
+        std::append_str(out, text)
+        return
+    }
+    var cut = limit
+    if cut < 0 { cut = 0 }
+    var back = 0
+    while cut > 0 && back < 3 && text[cut] >= 128 && text[cut] < 192 {
+        cut -= 1
+        back += 1
+    }
+    for i in 0..cut {
+        push(out, text[i])
+    }
+    append_trunc_marker(out, n - cut)
+}
+
+// Room for one more field with a key of `klen` and a text value of `vlen`
+// bytes? Counts a refused field in `dropped`.
+fn field_room(r: &mut Record, klen: i32, vlen: i32) -> bool {
+    var v = vlen
+    if v > r.max_value { v = r.max_value + 32 }
+    if len(r.fields) >= r.max_fields || len(r.data) > r.max_data - klen - v {
+        if r.dropped < 2147483647 { r.dropped = r.dropped + 1 }
+        return false
+    }
+    return true
+}
+
+fn key_len_capped(n: i32) -> i32 {
+    if n > 256 { return 256 + 32 }
+    return n
+}
+
+// Append a key from bytes: ill-formed UTF-8 is replaced now, so that equal
+// keys stay equal in every format. Keys are cut at 256 bytes.
+fn put_key(r: &mut Record, key: &[u8]) {
+    if len(key) <= 256 {
+        var ascii = true
+        for b in key {
+            if b >= 128 { ascii = false }
+        }
+        if ascii {
+            std::append_bytes(&mut r.data, key)
+        } else {
+            append_utf8_lossy(&mut r.data, key)
+        }
+        return
+    }
+    var cut: bytes = seq_new()
+    put_text(&mut cut, key, 256, false)
+    append_utf8_lossy(&mut r.data, &cut)
+}
+
+fn put_key_str(r: &mut Record, key: &str) {
+    put_text_str(&mut r.data, key, 256)
+}
+
+fn push_field(r: &mut Record, kind: Kind, ks: i32, ke: i32, i: i64, f: f64) {
+    push(r.fields, Field { kind: kind, ks: ks, ke: ke, vs: ke, ve: len(r.data), i: i, f: f })
+}
+
+/// Add a text field. The value's bytes are kept as given and shown as UTF-8 (ill-formed sequences as U+FFFD); a value over the limit is cut and marked `...[+N bytes]`.
+pub fn add_str(r: &mut Record, key: &[u8], value: &[u8]) {
+    if !field_room(r, key_len_capped(len(key)), len(value)) { return }
+    let ks = len(r.data)
+    put_key(r, key)
+    let ke = len(r.data)
+    let limit = r.max_value
+    put_text(&mut r.data, value, limit, false)
+    push_field(r, Kind::Str, ks, ke, 0, 0.0)
+}
+
+/// Add an error-text field: as `add_str`, with kind `Error`.
+pub fn add_error(r: &mut Record, key: &[u8], value: &[u8]) {
+    if !field_room(r, key_len_capped(len(key)), len(value)) { return }
+    let ks = len(r.data)
+    put_key(r, key)
+    let ke = len(r.data)
+    let limit = r.max_value
+    put_text(&mut r.data, value, limit, false)
+    push_field(r, Kind::Error, ks, ke, 0, 0.0)
+}
+
+/// Add a binary field, shown as lowercase hex. Bytes past the value limit are dropped and counted in the field's `i`.
+pub fn add_bytes(r: &mut Record, key: &[u8], value: &[u8]) {
+    if !field_room(r, key_len_capped(len(key)), len(value)) { return }
+    let ks = len(r.data)
+    put_key(r, key)
+    let ke = len(r.data)
+    var n = len(value)
+    var omitted = 0
+    if n > r.max_value {
+        omitted = n - r.max_value
+        n = r.max_value
+        if n < 0 { n = 0 }
+    }
+    std::append_bytes(&mut r.data, value[0:n])
+    push_field(r, Kind::Bytes, ks, ke, omitted as i64, 0.0)
+}
+
+fn add_number(r: &mut Record, key: &[u8], kind: Kind, i: i64, f: f64) {
+    if !field_room(r, key_len_capped(len(key)), 0) { return }
+    let ks = len(r.data)
+    put_key(r, key)
+    let ke = len(r.data)
+    push_field(r, kind, ks, ke, i, f)
+}
+
+/// Add an integer field.
+pub fn add_int(r: &mut Record, key: &[u8], value: i64) {
+    add_number(r, key, Kind::Int, value, 0.0)
+}
+
+/// Add a float field. NaN and the infinities are kept and shown as `NaN`, `+Inf`, `-Inf` (strings in JSON).
+pub fn add_float(r: &mut Record, key: &[u8], value: f64) {
+    add_number(r, key, Kind::Float, 0, value)
+}
+
+/// Add a boolean field.
+pub fn add_bool(r: &mut Record, key: &[u8], value: bool) {
+    var v: i64 = 0
+    if value { v = 1 }
+    add_number(r, key, Kind::Bool, v, 0.0)
+}
+
+/// Add a duration field, given in milliseconds.
+pub fn add_duration_ms(r: &mut Record, key: &[u8], ms: i64) {
+    add_number(r, key, Kind::Duration, ms, 0.0)
+}
+
+/// Add a redacted field: only the key is stored, and the value is shown as `***`.
+pub fn add_redacted(r: &mut Record, key: &[u8]) {
+    add_number(r, key, Kind::Redacted, 0, 0.0)
+}
+
+fn add_number_str(r: &mut Record, key: &str, kind: Kind, i: i64, f: f64) {
+    if !field_room(r, key_len_capped(len(key)), 0) { return }
+    let ks = len(r.data)
+    put_key_str(r, key)
+    let ke = len(r.data)
+    push_field(r, kind, ks, ke, i, f)
+}
+
+fn add_text_str(r: &mut Record, key: &str, kind: Kind, value: &[u8]) {
+    if !field_room(r, key_len_capped(len(key)), len(value)) { return }
+    let ks = len(r.data)
+    put_key_str(r, key)
+    let ke = len(r.data)
+    let limit = r.max_value
+    put_text(&mut r.data, value, limit, false)
+    push_field(r, kind, ks, ke, 0, 0.0)
+}
+
+fn add_str_str(r: &mut Record, key: &str, value: &str) {
+    if !field_room(r, key_len_capped(len(key)), len(value)) { return }
+    let ks = len(r.data)
+    put_key_str(r, key)
+    let ke = len(r.data)
+    let limit = r.max_value
+    put_text_str(&mut r.data, value, limit)
+    push_field(r, Kind::Str, ks, ke, 0, 0.0)
+}
+
+fn add_bytes_str(r: &mut Record, key: &str, value: &[u8]) {
+    if !field_room(r, key_len_capped(len(key)), len(value)) { return }
+    let ks = len(r.data)
+    put_key_str(r, key)
+    let ke = len(r.data)
+    var n = len(value)
+    var omitted = 0
+    if n > r.max_value {
+        omitted = n - r.max_value
+        n = r.max_value
+        if n < 0 { n = 0 }
+    }
+    std::append_bytes(&mut r.data, value[0:n])
+    push_field(r, Kind::Bytes, ks, ke, omitted as i64, 0.0)
+}
+
+/// Close a record before formatting: if fields were refused by the limits, append an integer field `dropped_fields` with their count.
+/// `emit` does this for records built through a logger.
+pub fn record_finish(r: &mut Record) {
+    if r.dropped <= 0 { return }
+    let ks = len(r.data)
+    std::append_str(&mut r.data, "dropped_fields")
+    let ke = len(r.data)
+    let count = r.dropped as i64
+    push_field(r, Kind::Int, ks, ke, count, 0.0)
+    r.dropped = 0
+}
+
+fn field_valid(r: &Record, f: Field) -> bool {
+    return f.ks >= 0 && f.ks <= f.ke && f.ke <= f.vs && f.vs <= f.ve && f.ve <= len(r.data)
+}
+
+fn kind_code(kind: Kind) -> i32 {
+    match kind {
+        Str => { return 0 }
+        Bytes => { return 1 }
+        Int => { return 2 }
+        Float => { return 3 }
+        Bool => { return 4 }
+        Duration => { return 5 }
+        Error => { return 6 }
+        Redacted => { return 7 }
+    }
+}
+
+// Is the key one of the record's own keys: time, level, msg, logger?
+fn key_reserved(key: &[u8]) -> bool {
+    let n = len(key)
+    if n == 3 { return eq_lit(key, "msg") }
+    if n == 4 { return eq_lit(key, "time") }
+    if n == 5 { return eq_lit(key, "level") }
+    if n == 6 { return eq_lit(key, "logger") }
+    return false
+}
+
+// Which fields are written: the valid ones that no later field hides by
+// having the same output key (the last one wins). The output key is the
+// key with `fields.` before a reserved key; with `clean` the key is compared
+// as logfmt and the console write it (see `append_plain_key`), otherwise as
+// JSON writes it (escaping keeps different keys different).
+fn shown_fields(r: &Record, clean: bool) -> [bool] {
+    let n = len(r.fields)
+    var keys: bytes = seq_new()
+    var starts: [i32] = seq_new()
+    var shown: [bool] = seq_new()
+    for i in 0..n {
+        let f = r.fields[i]
+        push(starts, len(keys))
+        if field_valid(r, f) {
+            push(shown, true)
+            let key = r.data[f.ks:f.ke]
+            if key_reserved(key) { std::append_str(&mut keys, "fields.") }
+            if clean {
+                append_plain_key(&mut keys, key)
+            } else {
+                std::append_bytes(&mut keys, key)
+            }
+        } else {
+            push(shown, false)
+        }
+    }
+    push(starts, len(keys))
+    if n <= 32 {
+        for i in 0..n {
+            if !shown[i] { continue }
+            let ki = keys[starts[i]:starts[i + 1]]
+            for j in i + 1..n {
+                if shown[j] && starts[j + 1] - starts[j] == starts[i + 1] - starts[i] && std::bytes_eq(ki, keys[starts[j]:starts[j + 1]]) {
+                    shown[i] = false
+                    break
+                }
+            }
+        }
+        return shown
+    }
+    var last: Map<i32> = std::map_new()
+    for i in 0..n {
+        if shown[i] {
+            let x = std::map_put(&mut last, keys[starts[i]:starts[i + 1]], i)
+        }
+    }
+    for i in 0..n {
+        if shown[i] {
+            let at = std::map_index(&last, keys[starts[i]:starts[i + 1]])
+            if at >= 0 && last.values[at] != i { shown[i] = false }
+        }
+    }
+    return shown
+}
+
+/// The number of fields stored in a record, hidden duplicates included.
+pub fn field_count(r: &Record) -> i32 {
+    return len(r.fields)
+}
+
+/// The index of the field that is shown for `key` (the last one with that key), or -1.
+pub fn field_find(r: &Record, key: &str) -> i32 {
+    var i = len(r.fields) - 1
+    while i >= 0 {
+        let f = r.fields[i]
+        if field_valid(r, f) && eq_lit(r.data[f.ks:f.ke], key) { return i }
+        i -= 1
+    }
+    return -1
+}
+
+/// The kind of field `index`; `Redacted` when the index is out of range.
+pub fn field_kind(r: &Record, index: i32) -> Kind {
+    if index < 0 || index >= len(r.fields) { return Kind::Redacted }
+    return r.fields[index].kind
+}
+
+/// The integer of field `index`: an `Int`, a `Bool` as 0 or 1, a `Duration` in milliseconds; 0 for other kinds or a bad index.
+pub fn field_int(r: &Record, index: i32) -> i64 {
+    if index < 0 || index >= len(r.fields) { return 0 }
+    let k = kind_code(r.fields[index].kind)
+    if k == 2 || k == 4 || k == 5 { return r.fields[index].i }
+    return 0
+}
+
+/// The float of field `index`: a `Float`, or an `Int` or `Duration` converted; 0.0 for other kinds or a bad index.
+pub fn field_float(r: &Record, index: i32) -> f64 {
+    if index < 0 || index >= len(r.fields) { return 0.0 }
+    let k = kind_code(r.fields[index].kind)
+    if k == 3 { return r.fields[index].f }
+    if k == 2 || k == 5 { return r.fields[index].i as f64 }
+    return 0.0
+}
+
+/// Append the key of field `index` to `out`; false when the index is out of range.
+pub fn field_key(r: &Record, index: i32, out: &mut bytes) -> bool {
+    if index < 0 || index >= len(r.fields) { return false }
+    let f = r.fields[index]
+    if !field_valid(r, f) { return false }
+    std::append_bytes(out, r.data[f.ks:f.ke])
+    return true
+}
+
+// The value as plain text, as logfmt shows it before quoting.
+fn append_value_text(r: &Record, f: Field, out: &mut bytes) {
+    let k = kind_code(f.kind)
+    if k == 0 || k == 6 {
+        std::append_bytes(out, r.data[f.vs:f.ve])
+    } else if k == 1 {
+        append_hex(out, r.data[f.vs:f.ve])
+        if f.i > 0 { append_trunc_marker(out, f.i as i32) }
+    } else if k == 2 {
+        std::append_i64_decimal(out, f.i)
+    } else if k == 3 {
+        append_float(out, f.f)
+    } else if k == 4 {
+        if f.i != 0 {
+            std::append_str(out, "true")
+        } else {
+            std::append_str(out, "false")
+        }
+    } else if k == 5 {
+        append_seconds(out, f.i, false)
+        push(out, 's')
+    } else {
+        std::append_str(out, "***")
+    }
+}
+
+/// Append the value of field `index` as plain text (text as its bytes, binary as hex, numbers in decimal, a duration as `1.234s`, a redacted value as `***`); false when the index is out of range.
+pub fn field_text(r: &Record, index: i32, out: &mut bytes) -> bool {
+    if index < 0 || index >= len(r.fields) { return false }
+    let f = r.fields[index]
+    if !field_valid(r, f) { return false }
+    append_value_text(r, f, out)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Formats
+// ---------------------------------------------------------------------------
+
+fn json_value(r: &Record, f: Field, out: &mut bytes) {
+    let k = kind_code(f.kind)
+    if k == 0 || k == 6 {
+        append_json_string(out, r.data[f.vs:f.ve])
+    } else if k == 1 {
+        push(out, '"')
+        append_hex(out, r.data[f.vs:f.ve])
+        if f.i > 0 { append_trunc_marker(out, f.i as i32) }
+        push(out, '"')
+    } else if k == 2 {
+        std::append_i64_decimal(out, f.i)
+    } else if k == 3 {
+        if f.f != f.f || f.f - f.f != 0.0 {
+            push(out, '"')
+            append_float(out, f.f)
+            push(out, '"')
+        } else {
+            append_float(out, f.f)
+        }
+    } else if k == 4 {
+        if f.i != 0 {
+            std::append_str(out, "true")
+        } else {
+            std::append_str(out, "false")
+        }
+    } else if k == 5 {
+        append_seconds(out, f.i, true)
+    } else {
+        std::append_str(out, "\"***\"")
+    }
+}
+
+/// Append a record as one JSON object, without a newline.
+/// Keys come in a fixed order: `time` (when the record has one; an RFC 3339
+/// string, or uptime as `+12.345s`), `level`, `msg`, `logger` (when the
+/// record has a name), then the fields in the order they were added.
+/// Duplicate keys: the last field with a key wins and earlier ones are left
+/// out. A field named `time`, `level`, `msg` or `logger` is written as
+/// `fields.NAME`. Strings follow `append_json_string`. Non-finite floats
+/// are the strings `"NaN"`, `"+Inf"`, `"-Inf"`; binary values are hex
+/// strings; a duration is a number of seconds.
+pub fn format_json(r: &Record, out: &mut bytes) {
+    if r.time_kind != 0 {
+        std::append_str(out, "{\"time\":\"")
+        append_time(out, r)
+        std::append_str(out, "\",\"level\":\"")
+    } else {
+        std::append_str(out, "{\"level\":\"")
+    }
+    let name = level_name(r.level)
+    std::append_str(out, &name)
+    std::append_str(out, "\",\"msg\":")
+    append_json_string(out, &r.msg)
+    if len(r.name) > 0 {
+        std::append_str(out, ",\"logger\":")
+        append_json_string(out, &r.name)
+    }
+    let shown = shown_fields(r, false)
+    for i in 0..len(r.fields) {
+        if !shown[i] { continue }
+        let f = r.fields[i]
+        push(out, ',')
+        push(out, '"')
+        if key_reserved(r.data[f.ks:f.ke]) { std::append_str(out, "fields.") }
+        append_escaped(out, r.data[f.ks:f.ke], 0)
+        push(out, '"')
+        push(out, ':')
+        json_value(r, f, out)
+    }
+    push(out, '}')
+}
+
+fn append_pairs(r: &Record, color: bool, out: &mut bytes) {
+    var value: bytes = seq_new()
+    let shown = shown_fields(r, true)
+    for i in 0..len(r.fields) {
+        if !shown[i] { continue }
+        let f = r.fields[i]
+        if color {
+            if kind_code(f.kind) == 6 {
+                std::append_str(out, " \x1b[31m")
+            } else {
+                std::append_str(out, " \x1b[2m")
+            }
+        } else {
+            push(out, ' ')
+        }
+        if key_reserved(r.data[f.ks:f.ke]) { std::append_str(out, "fields.") }
+        append_plain_key(out, r.data[f.ks:f.ke])
+        push(out, '=')
+        let k = kind_code(f.kind)
+        if k == 0 || k == 6 {
+            append_logfmt_value(out, r.data[f.vs:f.ve])
+        } else if k == 1 {
+            clear(&mut value)
+            append_value_text(r, f, &mut value)
+            append_logfmt_value(out, &value)
+        } else {
+            append_value_text(r, f, out)
+        }
+        if color { std::append_str(out, "\x1b[0m") }
+    }
+}
+
+/// Append a record as one logfmt line, without a newline: `time=... level=info msg="..." logger=db key=value ...`.
+/// Pairs are separated by one space. Values follow `append_logfmt_value`.
+/// In a key, a space, a control byte, `=`, `"` and DEL become `_`, and an
+/// empty key is `_`. Duplicate and reserved keys are treated as in
+/// `format_json`, but keys are compared after that replacement, so that
+/// `a b` and `a_b` count as the same key. A duration is
+/// `1.234s`, binary is hex, a redacted value is `***`.
+pub fn format_logfmt(r: &Record, out: &mut bytes) {
+    if r.time_kind != 0 {
+        std::append_str(out, "time=")
+        append_time(out, r)
+        push(out, ' ')
+    }
+    std::append_str(out, "level=")
+    let name = level_name(r.level)
+    std::append_str(out, &name)
+    std::append_str(out, " msg=")
+    append_logfmt_value(out, &r.msg)
+    if len(r.name) > 0 {
+        std::append_str(out, " logger=")
+        append_logfmt_value(out, &r.name)
+    }
+    append_pairs(r, false, out)
+}
+
+fn level_color(level: Level) -> str {
+    match level {
+        Trace => { return "\x1b[2m" }
+        Debug => { return "\x1b[36m" }
+        Info => { return "\x1b[32m" }
+        Warn => { return "\x1b[33m" }
+        Error => { return "\x1b[31m" }
+        Fatal => { return "\x1b[1;31m" }
+        Off => { return "\x1b[2m" }
+    }
+}
+
+/// Append a record in the console format, without a final newline: `TIME LEVEL [logger] message key=value ...`.
+/// The level is five columns wide (`INFO `). A newline in the message
+/// starts a continuation line indented by four spaces, and the fields
+/// follow the last line; other control bytes in the message are shown as
+/// `\xHH`, so a message cannot send escape sequences to the terminal.
+/// Fields are written as in `format_logfmt`. With `color`, the level is
+/// coloured (trace dim, debug cyan, info green, warn yellow, error red,
+/// fatal bold red), each field is dimmed and an `Error` field is red.
+pub fn format_console(r: &Record, color: bool, out: &mut bytes) {
+    if r.time_kind != 0 {
+        append_time(out, r)
+        push(out, ' ')
+    }
+    if color {
+        let c = level_color(r.level)
+        std::append_str(out, &c)
+    }
+    let name = level_upper5(r.level)
+    std::append_str(out, &name)
+    if color { std::append_str(out, "\x1b[0m") }
+    push(out, ' ')
+    if len(r.name) > 0 {
+        push(out, '[')
+        append_message(out, &r.name, false)
+        push(out, ']')
+        push(out, ' ')
+    }
+    append_message(out, &r.msg, true)
+    append_pairs(r, color, out)
+}
+
+/// Append a record through a line template, without a newline.
+/// Placeholders: `{time}`, `{level}` (lowercase), `{LEVEL}` (uppercase,
+/// five columns), `{logger}`, `{msg}` (one line: a newline is written as
+/// `\n` and other control bytes as `\xHH`), `{fields}` (logfmt pairs
+/// separated by spaces), `{json}` (the whole record as JSON) and `{{` for
+/// a brace. Anything else is copied as it is.
+pub fn format_template(r: &Record, template: &[u8], out: &mut bytes) {
+    let n = len(template)
+    var i = 0
+    while i < n {
+        let b = template[i]
+        if b != '{' {
+            push(out, b)
+            i += 1
+            continue
+        }
+        if i + 1 < n && template[i + 1] == '{' {
+            push(out, '{')
+            i += 2
+            continue
+        }
+        var j = i + 1
+        while j < n && j - i <= 8 && template[j] != '}' {
+            j += 1
+        }
+        if j >= n || template[j] != '}' {
+            push(out, b)
+            i += 1
+            continue
+        }
+        let word = template[i + 1:j]
+        if eq_lit(word, "time") {
+            if r.time_kind != 0 { append_time(out, r) }
+        } else if eq_lit(word, "level") {
+            let name = level_name(r.level)
+            std::append_str(out, &name)
+        } else if eq_lit(word, "LEVEL") {
+            let name = level_upper5(r.level)
+            std::append_str(out, &name)
+        } else if eq_lit(word, "logger") {
+            append_message(out, &r.name, false)
+        } else if eq_lit(word, "msg") {
+            append_message(out, &r.msg, false)
+        } else if eq_lit(word, "fields") {
+            var pairs: bytes = seq_new()
+            append_pairs(r, false, &mut pairs)
+            if len(pairs) > 0 { std::append_bytes(out, pairs[1:]) }
+        } else if eq_lit(word, "json") {
+            format_json(r, out)
+        } else {
+            std::append_bytes(out, template[i:j + 1])
+        }
+        i = j + 1
+    }
+}
+
+/// Append a record in the given format, without a final newline; `color` applies to `Console` and `template` to `Template`.
+pub fn format_record(r: &Record, format: Format, color: bool, template: &[u8], out: &mut bytes) {
+    match format {
+        Json => { format_json(r, out) }
+        Logfmt => { format_logfmt(r, out) }
+        Console => { format_console(r, color, out) }
+        Template => { format_template(r, template, out) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsers
+// ---------------------------------------------------------------------------
+
+fn is_space(b: u8) -> bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn skip_ws(text: &[u8], at: i32) -> i32 {
+    var i = at
+    while i < len(text) && is_space(text[i]) {
+        i += 1
+    }
+    return i
+}
+
+fn hex_value(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0') as i32 }
+    if b >= 'a' && b <= 'f' { return (b - 'a') as i32 + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A') as i32 + 10 }
+    return -1
+}
+
+// Four hex digits at text[at..]; -1 if not.
+fn hex4(text: &[u8], at: i32) -> i32 {
+    if at + 4 > len(text) { return -1 }
+    var v = 0
+    for i in at..at + 4 {
+        let d = hex_value(text[i])
+        if d < 0 { return -1 }
+        v = v * 16 + d
+    }
+    return v
+}
+
+fn push_code_point(out: &mut bytes, cp: i32) {
+    if cp < 128 {
+        push(out, cp as u8)
+    } else if cp < 2048 {
+        push(out, (192 + cp / 64) as u8)
+        push(out, (128 + cp % 64) as u8)
+    } else if cp < 65536 {
+        push(out, (224 + cp / 4096) as u8)
+        push(out, (128 + (cp / 64) % 64) as u8)
+        push(out, (128 + cp % 64) as u8)
+    } else {
+        push(out, (240 + cp / 262144) as u8)
+        push(out, (128 + (cp / 4096) % 64) as u8)
+        push(out, (128 + (cp / 64) % 64) as u8)
+        push(out, (128 + cp % 64) as u8)
+    }
+}
+
+// Decode a quoted string starting at text[at] == '"'. Appends the decoded
+// bytes and returns the index after the closing quote, or -(offset + 1) of
+// the problem. `strict`: JSON rules (a raw control byte or an unknown
+// escape is an error); otherwise an unknown escape keeps its character.
+fn read_quoted(text: &[u8], at: i32, out: &mut bytes, strict: bool) -> i32 {
+    let n = len(text)
+    var i = at + 1
+    var run = i
+    while i < n {
+        let b = text[i]
+        if b == '"' {
+            if i > run { std::append_bytes(out, text[run:i]) }
+            return i + 1
+        }
+        if b < 32 && strict { return 0 - (i + 1) }
+        if b != '\\' {
+            i += 1
+            continue
+        }
+        if i > run { std::append_bytes(out, text[run:i]) }
+        if i + 1 >= n { return 0 - (i + 1) }
+        let c = text[i + 1]
+        i += 2
+        if c == 'n' {
+            push(out, '\n')
+        } else if c == 't' {
+            push(out, '\t')
+        } else if c == 'r' {
+            push(out, '\r')
+        } else if c == 'b' && strict {
+            push(out, 8)
+        } else if c == 'f' && strict {
+            push(out, 12)
+        } else if c == 'u' {
+            var cp = hex4(text, i)
+            if cp < 0 { return 0 - (i - 1) }
+            i += 4
+            if cp >= 55296 && cp < 56320 {
+                var low = -1
+                if i + 1 < n && text[i] == '\\' && text[i + 1] == 'u' { low = hex4(text, i + 2) }
+                if low >= 56320 && low < 57344 {
+                    cp = 65536 + (cp - 55296) * 1024 + (low - 56320)
+                    i += 6
+                } else {
+                    cp = 65533
+                }
+            } else if cp >= 56320 && cp < 57344 {
+                cp = 65533
+            }
+            push_code_point(out, cp)
+        } else if c == '"' || c == '\\' || c == '/' || !strict {
+            push(out, c)
+        } else {
+            return 0 - (i - 1)
+        }
+        run = i
+    }
+    return 0 - (n + 1)
+}
+
+// Skip one JSON array or object starting at text[at]; brackets must pair
+// up and strings close, the contents are not otherwise checked. Returns the index
+// after it, or -(offset + 1).
+fn skip_nested(text: &[u8], at: i32) -> i32 {
+    let n = len(text)
+    var open: bytes = seq_new()
+    var i = at
+    while i < n {
+        let b = text[i]
+        if b == '"' {
+            i += 1
+            while i < n && text[i] != '"' {
+                if text[i] == '\\' { i += 1 }
+                i += 1
+            }
+            if i >= n { return 0 - (n + 1) }
+        } else if b == '{' || b == '[' {
+            push(open, b)
+        } else if b == '}' || b == ']' {
+            match pop(open) {
+                Some(o) => {
+                    if (o == '{' && b != '}') || (o == '[' && b != ']') { return 0 - (i + 1) }
+                }
+                None => { return 0 - (i + 1) }
+            }
+            if len(open) == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    return 0 - (n + 1)
+}
+
+fn level_exact(text: &[u8]) -> i32 {
+    if eq_lit(text, "trace") { return 0 }
+    if eq_lit(text, "debug") { return 1 }
+    if eq_lit(text, "info") { return 2 }
+    if eq_lit(text, "warn") { return 3 }
+    if eq_lit(text, "error") { return 4 }
+    if eq_lit(text, "fatal") { return 5 }
+    return -1
+}
+
+// Parser state: which of the record's own keys were already taken.
+struct Seen {
+    time: bool,
+    level: bool,
+    msg: bool,
+    logger: bool,
+}
+
+// Store a text value: as the record's time, level, message or name when the
+// key says so (first occurrence, and a value of the right form), else as a
+// field.
+fn take_text(r: &mut Record, seen: &mut Seen, key: &[u8], value: &[u8]) {
+    if eq_lit(key, "msg") && !seen.msg {
+        seen.msg = true
+        std::append_bytes(&mut r.msg, value)
+        return
+    }
+    if eq_lit(key, "logger") && !seen.logger {
+        seen.logger = true
+        std::append_bytes(&mut r.name, value)
+        return
+    }
+    if eq_lit(key, "level") && !seen.level {
+        let rank = level_exact(value)
+        if rank >= 0 {
+            seen.level = true
+            r.level = level_from_rank(rank)
+            return
+        }
+    }
+    if eq_lit(key, "time") && !seen.time {
+        match parse_uptime(value) {
+            Some(ms) => {
+                seen.time = true
+                r.time_kind = 1
+                r.time_ms = ms
+                return
+            }
+            None => { }
+        }
+        match parse_rfc3339(value) {
+            Some(ms) => {
+                seen.time = true
+                r.time_kind = 2
+                r.time_ms = ms
+                return
+            }
+            None => { }
+        }
+    }
+    add_str(r, key, value)
+}
+
+fn parse_record() -> Record {
+    var r = record_new(Level::Info, "")
+    r.max_value = 2147483647
+    r.max_fields = 2147483647
+    r.max_data = 2147483647
+    return r
+}
+
+/// Parse one JSON object, as `format_json` writes it, into a record.
+/// `time`, `level`, `msg` and `logger` set the record's own parts when they
+/// are strings of the right form (the first occurrence; `level` must be one
+/// of the six lowercase names); anything else becomes a field. A string is a
+/// `Str` field, `true`/`false` a `Bool`, a number an `Int` when it is an
+/// integer that fits an `i64` and otherwise a `Float`; `null` and nested
+/// arrays and objects are kept as `Str` fields holding their JSON text. A
+/// record without a level is `Info`. Formatting the result with
+/// `format_json` gives back a line that `format_json` wrote, byte for byte.
+/// Surrounding white space is allowed; any other byte after the object is an
+/// error. No size limits apply to a parsed record.
+pub fn parse_json(line: &[u8]) -> Result<Record, ParseError> {
+    let n = len(line)
+    var i = skip_ws(line, 0)
+    if i >= n { return Result::Err(ParseError::Empty) }
+    if line[i] != '{' { return Result::Err(ParseError::Syntax(i)) }
+    var r = parse_record()
+    var seen = Seen { time: false, level: false, msg: false, logger: false }
+    var key: bytes = seq_new()
+    var value: bytes = seq_new()
+    i = skip_ws(line, i + 1)
+    var more = true
+    if i < n && line[i] == '}' {
+        i += 1
+        more = false
+    }
+    while more {
+        if i >= n || line[i] != '"' { return Result::Err(ParseError::Syntax(i)) }
+        clear(&mut key)
+        i = read_quoted(line, i, &mut key, true)
+        if i < 0 { return Result::Err(ParseError::Syntax(0 - i - 1)) }
+        i = skip_ws(line, i)
+        if i >= n || line[i] != ':' { return Result::Err(ParseError::Syntax(i)) }
+        i = skip_ws(line, i + 1)
+        if i >= n { return Result::Err(ParseError::Syntax(i)) }
+        let b = line[i]
+        if b == '"' {
+            clear(&mut value)
+            i = read_quoted(line, i, &mut value, true)
+            if i < 0 { return Result::Err(ParseError::Syntax(0 - i - 1)) }
+            take_text(&mut r, &mut seen, &key, &value)
+        } else if b == '{' || b == '[' {
+            let end = skip_nested(line, i)
+            if end < 0 { return Result::Err(ParseError::Syntax(0 - end - 1)) }
+            add_str(&mut r, &key, line[i:end])
+            i = end
+        } else {
+            var j = i
+            while j < n && line[j] != ',' && line[j] != '}' && !is_space(line[j]) {
+                j += 1
+            }
+            let word = line[i:j]
+            if eq_lit(word, "true") {
+                add_bool(&mut r, &key, true)
+            } else if eq_lit(word, "false") {
+                add_bool(&mut r, &key, false)
+            } else if eq_lit(word, "null") {
+                add_str(&mut r, &key, word)
+            } else {
+                var done = false
+                match std::parse_i64_decimal(word) {
+                    Some(v) => {
+                        add_int(&mut r, &key, v)
+                        done = true
+                    }
+                    None => { }
+                }
+                if !done {
+                    match std::parse_f64(word) {
+                        Some(x) => { add_float(&mut r, &key, x) }
+                        None => { return Result::Err(ParseError::Syntax(i)) }
+                    }
+                }
+            }
+            i = j
+        }
+        i = skip_ws(line, i)
+        if i >= n { return Result::Err(ParseError::Syntax(i)) }
+        if line[i] == ',' {
+            i = skip_ws(line, i + 1)
+        } else if line[i] == '}' {
+            i += 1
+            more = false
+        } else {
+            return Result::Err(ParseError::Syntax(i))
+        }
+    }
+    i = skip_ws(line, i)
+    if i != n { return Result::Err(ParseError::Syntax(i)) }
+    return Result::Ok(r)
+}
+
+fn logfmt_key_byte(b: u8) -> bool {
+    return b > 32 && b != '=' && b != '"' && b != 127
+}
+
+/// Parse one logfmt line, as `format_logfmt` writes it, into a record.
+/// Pairs are separated by spaces or tabs. A key is a run of bytes other
+/// than space, control bytes, `=` and `"`. A quoted value is unescaped
+/// (`\"`, `\\`, `\n`, `\r`, `\t`, `\uXXXX`; another escaped character
+/// stands for itself). `time`, `level`, `msg` and `logger` set the record's
+/// own parts as in `parse_json`. A bare value is a `Bool` when it is `true`
+/// or `false`, an `Int` or a `Float` when it is exactly the text lignite
+/// writes for that number, else a `Str`; a quoted value is always a `Str`;
+/// a key with no `=` is a `Bool` that is true. Formatting the result with
+/// `format_logfmt` gives back a line that `format_logfmt` wrote, byte for
+/// byte.
+pub fn parse_logfmt(line: &[u8]) -> Result<Record, ParseError> {
+    let n = len(line)
+    var i = skip_ws(line, 0)
+    if i >= n { return Result::Err(ParseError::Empty) }
+    var r = parse_record()
+    var seen = Seen { time: false, level: false, msg: false, logger: false }
+    var value: bytes = seq_new()
+    var check: bytes = seq_new()
+    while i < n {
+        var j = i
+        while j < n && logfmt_key_byte(line[j]) {
+            j += 1
+        }
+        if j == i { return Result::Err(ParseError::Syntax(i)) }
+        let key = line[i:j]
+        if j >= n || is_space(line[j]) {
+            add_bool(&mut r, key, true)
+            i = skip_ws(line, j)
+            continue
+        }
+        if line[j] != '=' { return Result::Err(ParseError::Syntax(j)) }
+        j += 1
+        if j < n && line[j] == '"' {
+            clear(&mut value)
+            let end = read_quoted(line, j, &mut value, false)
+            if end < 0 { return Result::Err(ParseError::Syntax(0 - end - 1)) }
+            if end < n && !is_space(line[end]) { return Result::Err(ParseError::Syntax(end)) }
+            take_text(&mut r, &mut seen, key, &value)
+            i = skip_ws(line, end)
+            continue
+        }
+        var e = j
+        while e < n && !is_space(line[e]) {
+            if line[e] == '"' { return Result::Err(ParseError::Syntax(e)) }
+            e += 1
+        }
+        let word = line[j:e]
+        i = skip_ws(line, e)
+        if key_reserved(key) {
+            take_text(&mut r, &mut seen, key, word)
+            continue
+        }
+        if eq_lit(word, "true") {
+            add_bool(&mut r, key, true)
+            continue
+        }
+        if eq_lit(word, "false") {
+            add_bool(&mut r, key, false)
+            continue
+        }
+        var done = false
+        if e > j && (word[0] == '-' || (word[0] >= '0' && word[0] <= '9')) {
+            match std::parse_i64_decimal(word) {
+                Some(v) => {
+                    clear(&mut check)
+                    std::append_i64_decimal(&mut check, v)
+                    if std::bytes_eq(&check, word) {
+                        add_int(&mut r, key, v)
+                        done = true
+                    }
+                }
+                None => { }
+            }
+            if !done {
+                match std::parse_f64(word) {
+                    Some(x) => {
+                        clear(&mut check)
+                        append_float(&mut check, x)
+                        if std::bytes_eq(&check, word) {
+                            add_float(&mut r, key, x)
+                            done = true
+                        }
+                    }
+                    None => { }
+                }
+            }
+        }
+        if !done { add_str(&mut r, key, word) }
+    }
+    return Result::Ok(r)
+}
+
+// ---------------------------------------------------------------------------
+// Environment and process
+// ---------------------------------------------------------------------------
+
+/// Look up `name` in an environment block (`NAME=value` entries separated by NUL bytes, as in `/proc/self/environ`) and append its value to `out`.
+pub fn env_lookup(environ: &[u8], name: &str, out: &mut bytes) -> bool {
+    let n = len(environ)
+    let k = len(name)
+    var start = 0
+    while start < n {
+        var end = start
+        while end < n && environ[end] != 0 {
+            end += 1
+        }
+        if end - start > k && environ[start + k] == '=' && eq_lit(environ[start:start + k], name) {
+            std::append_bytes(out, environ[start + k + 1:end])
+            return true
+        }
+        start = end + 1
+    }
+    return false
+}
+
+/// Append the value of the environment variable `name` to `out`. Linux only: it reads `/proc/self/environ`, which holds the environment the process started with; false when the variable or the file is missing.
+pub fn env_get(name: &str, out: &mut bytes) -> bool {
+    match fs::read_all("/proc/self/environ") {
+        Ok(block) => { return env_lookup(&block, name, out) }
+        Err(e) => { return false }
+    }
+}
+
+/// Whether colour is allowed for a descriptor: it must be a terminal, `NO_COLOR` must be unset or empty, and `TERM` must not be `dumb`.
+pub fn color_allowed(environ: &[u8], is_terminal: bool) -> bool {
+    if !is_terminal { return false }
+    var v: bytes = seq_new()
+    if env_lookup(environ, "NO_COLOR", &mut v) && len(v) > 0 { return false }
+    clear(&mut v)
+    if env_lookup(environ, "TERM", &mut v) && eq_lit(&v, "dumb") { return false }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Sinks
+// ---------------------------------------------------------------------------
+
+fn sink_base(kind: i32, format: Format) -> Sink {
+    return Sink {
+        kind: kind,
+        format: format,
+        color: false,
+        template: seq_new(),
+        min_rank: 0,
+        flush_rank: 3,
+        fd: -1,
+        buf: seq_new(),
+        buf_records: 0,
+        stalled: false,
+        buf_limit: 0,
+        pending_limit: 1048576,
+        path: seq_new(),
+        max_size: 0,
+        keep: 0,
+        size: 0,
+        rotate_after: 0,
+        lines: seq_new(),
+        ring_cap: 0,
+        ring_head: 0,
+        trigger_rank: 6,
+        dump_fd: -1,
+        records: seq_new(),
+        stats: SinkStats { records: 0, bytes: 0, write_errors: 0, dropped: 0, blocked: 0, rotations: 0, rotate_errors: 0 },
+    }
+}
+
+/// A sink that counts records and discards them.
+pub fn sink_null() -> Sink {
+    return sink_base(0, Format::Json)
+}
+
+/// A sink that writes to a descriptor the program owns (lignite never closes it), unbuffered, with colour off.
+pub fn sink_fd(fd: i32, format: Format) -> Sink {
+    var s = sink_base(1, format)
+    s.fd = fd
+    return s
+}
+
+/// A console sink on standard error; colour is on when standard error is a terminal and the environment allows it (see `color_allowed`).
+pub fn sink_stderr() -> Sink {
+    var s = sink_fd(2, Format::Console)
+    if fs::is_terminal(2) == 1 {
+        match fs::read_all("/proc/self/environ") {
+            Ok(block) => { s.color = color_allowed(&block, true) }
+            Err(e) => { s.color = true }
+        }
+    }
+    return s
+}
+
+fn file_open(s: &mut Sink) {
+    match fs::open_append_bytes(&s.path) {
+        Ok(f) => {
+            s.fd = fs::into_fd(f)
+            let size = fs::seek_fd(s.fd, 0, fs::seek_end())
+            if size > 0 {
+                s.size = size
+            } else {
+                s.size = 0
+            }
+        }
+        Err(e) => {
+            s.fd = -1
+            s.stats.write_errors = s.stats.write_errors + 1
+        }
+    }
+}
+
+/// A sink that appends to the file at `path`, creating it, with size-based rotation.
+/// When writing would take the file past `max_size` bytes, `path` is
+/// renamed to `path.1` (after `path.1` to `path.2` and so on, keeping
+/// `keep` old files) and a new file is started. `max_size <= 0` turns
+/// rotation off; `keep <= 0` keeps no old file (the file is removed and
+/// started again). A record is never split across files, so one record
+/// larger than `max_size` makes one oversized file. There is no time-based
+/// rotation: Cave has no wall clock. If the file cannot be opened the sink
+/// counts a write error and tries again at the next write.
+pub fn sink_file_bytes(path: &[u8], format: Format, max_size: i64, keep: i32) -> Sink {
+    var s = sink_base(2, format)
+    std::append_bytes(&mut s.path, path)
+    s.max_size = max_size
+    s.keep = keep
+    if keep > 1000 { s.keep = 1000 }
+    file_open(&mut s)
+    return s
+}
+
+/// `sink_file_bytes` for a path given as text.
+pub fn sink_file(path: &str, format: Format, max_size: i64, keep: i32) -> Sink {
+    let p = std::bytes_from_str(path)
+    return sink_file_bytes(&p, format, max_size, keep)
+}
+
+/// An in-memory ring that keeps the formatted lines of the last `capacity` records (at least 1): a flight recorder.
+pub fn sink_ring(capacity: i32, format: Format) -> Sink {
+    var s = sink_base(3, format)
+    s.ring_cap = capacity
+    if capacity < 1 { s.ring_cap = 1 }
+    return s
+}
+
+/// A sink that keeps every record it accepts, for tests to inspect with the `captured_*` functions.
+pub fn sink_capture() -> Sink {
+    return sink_base(4, Format::Json)
+}
+
+/// Set the lowest level a sink accepts.
+pub fn sink_level(s: &mut Sink, level: Level) {
+    s.min_rank = level_rank(level)
+}
+
+/// Set the write buffer of a descriptor or file sink to `size` bytes (0, the default, writes each record at once).
+/// A buffered sink is flushed when the buffer reaches `size`, when a record
+/// at or above the flush level arrives (`Warn` by default), and by `flush`
+/// and `close`.
+pub fn sink_buffer(s: &mut Sink, size: i32) {
+    s.buf_limit = size
+    if size < 0 { s.buf_limit = 0 }
+}
+
+/// Set the level at or above which a buffered sink is flushed at once (`Off`: only on size and on `flush`).
+pub fn sink_flush_level(s: &mut Sink, level: Level) {
+    s.flush_rank = level_rank(level)
+}
+
+/// Set how many bytes a sink may hold back while its descriptor would block (default 1 MiB); records arriving beyond that are dropped and counted.
+pub fn sink_pending_limit(s: &mut Sink, size: i32) {
+    s.pending_limit = size
+    if size < 0 { s.pending_limit = 0 }
+}
+
+/// Turn colour on or off for a console-format sink.
+pub fn sink_color(s: &mut Sink, on: bool) {
+    s.color = on
+}
+
+/// Set a sink's format.
+pub fn sink_format(s: &mut Sink, format: Format) {
+    s.format = format
+}
+
+/// Give a sink a line template (see `format_template`) and set its format to `Template`.
+pub fn sink_template(s: &mut Sink, template: &str) {
+    clear(&mut s.template)
+    std::append_str(&mut s.template, template)
+    s.format = Format::Template
+}
+
+/// Make a ring sink write its lines to `fd` and empty itself whenever it accepts a record at or above `level`.
+pub fn ring_dump_on(s: &mut Sink, level: Level, fd: i32) {
+    s.trigger_rank = level_rank(level)
+    s.dump_fd = fd
+}
+
+fn append_numbered(path: &bytes, index: i32, out: &mut bytes) {
+    clear(out)
+    std::append_bytes(out, path)
+    push(out, '.')
+    std::append_i64_decimal(out, index as i64)
+}
+
+fn file_rotate(s: &mut Sink) {
+    let c = fs::close_fd(s.fd)
+    s.fd = -1
+    var ok = true
+    if s.keep <= 0 {
+        match fs::remove_bytes(&s.path) {
+            Ok(v) => { }
+            Err(e) => { ok = false }
+        }
+    } else {
+        var from: bytes = seq_new()
+        var to: bytes = seq_new()
+        var i = s.keep - 1
+        while i >= 1 && ok {
+            append_numbered(&s.path, i, &mut from)
+            append_numbered(&s.path, i + 1, &mut to)
+            match fs::rename_bytes(&from, &to) {
+                Ok(v) => { }
+                Err(e) => {
+                    match e {
+                        Os(code) => {
+                            if code != 2 { ok = false }
+                        }
+                        InteriorNul => { ok = false }
+                    }
+                }
+            }
+            i -= 1
+        }
+        if ok {
+            append_numbered(&s.path, 1, &mut to)
+            match fs::rename_bytes(&s.path, &to) {
+                Ok(v) => { }
+                Err(e) => { ok = false }
+            }
+        }
+    }
+    let errors = s.stats.write_errors
+    file_open(s)
+    if ok {
+        s.stats.rotations = s.stats.rotations + 1
+        s.rotate_after = 0
+    } else {
+        s.stats.rotate_errors = s.stats.rotate_errors + 1
+        s.rotate_after = s.size + s.max_size
+        if s.fd >= 0 { s.stats.write_errors = errors }
+    }
+}
+
+fn sink_lose_buffer(s: &mut Sink) {
+    s.stats.dropped = s.stats.dropped + s.buf_records
+    s.buf_records = 0
+    s.stalled = false
+    clear(&mut s.buf)
+}
+
+// Write a descriptor or file sink's buffer. What cannot be written because
+// the descriptor would block stays in the buffer.
+fn sink_flush(s: &mut Sink) {
+    let n = len(s.buf)
+    if n == 0 || (s.kind != 1 && s.kind != 2) { return }
+    if s.kind == 2 {
+        if s.fd < 0 { file_open(s) }
+        if s.fd >= 0 && s.max_size > 0 && s.size > 0 && s.size + (n as i64) > s.max_size && s.size >= s.rotate_after {
+            file_rotate(s)
+        }
+    }
+    if s.fd < 0 {
+        if s.kind == 1 { s.stats.write_errors = s.stats.write_errors + 1 }
+        sink_lose_buffer(s)
+        return
+    }
+    var off = 0
+    var tries = 0
+    var hard = false
+    var code: i64 = 0
+    while off < n {
+        let w = fs::write_status(s.fd, s.buf[off:n])
+        if w > 0 {
+            off = off + (w as i32)
+            continue
+        }
+        if w == -4 {
+            tries += 1
+            if tries < 64 { continue }
+            break
+        }
+        if w == -11 || w == 0 { break }
+        hard = true
+        code = w
+        break
+    }
+    s.size = s.size + (off as i64)
+    s.stats.bytes = s.stats.bytes + (off as i64)
+    if hard {
+        s.stats.write_errors = s.stats.write_errors + 1
+        sink_lose_buffer(s)
+        if s.kind == 2 && code == -9 { s.fd = -1 }
+        return
+    }
+    if off == n {
+        clear(&mut s.buf)
+        s.buf_records = 0
+        s.stalled = false
+    } else {
+        s.stalled = true
+        s.stats.blocked = s.stats.blocked + 1
+        if off > 0 {
+            let ok = std::discard_prefix(&mut s.buf, off)
+        }
+    }
+}
+
+// Write a whole buffer to a descriptor that is expected to block rather
+// than refuse; false on any failure.
+fn write_fully(fd: i32, buf: &bytes) -> bool {
+    let n = len(buf)
+    var off = 0
+    var tries = 0
+    while off < n {
+        let w = fs::write_status(fd, buf[off:n])
+        if w > 0 {
+            off = off + (w as i32)
+            continue
+        }
+        tries += 1
+        if (w == -4 || w == -11) && tries < 1000 {
+            if w == -11 {
+                let z = proc::sleep_ms(1)
+            }
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+fn ring_store(s: &mut Sink, line: &bytes) {
+    if s.ring_cap < 1 { s.ring_cap = 1 }
+    if s.ring_head < 0 || s.ring_head >= len(s.lines) { s.ring_head = 0 }
+    if len(s.lines) < s.ring_cap {
+        push(s.lines, std::clone_bytes(line))
+        return
+    }
+    let at = s.ring_head
+    {
+        let slot = &mut s.lines[at]
+        let k = len(slot)
+        if k > 0 {
+            let ok = std::discard_prefix(slot, k)
+        }
+        std::append_bytes(slot, line)
+    }
+    s.ring_head = (at + 1) % len(s.lines)
+}
+
+fn ring_collect(s: &Sink, out: &mut bytes) {
+    let n = len(s.lines)
+    var head = s.ring_head
+    if head < 0 || head >= n { head = 0 }
+    for k in 0..n {
+        let at = (head + k) % n
+        std::append_bytes(out, &s.lines[at])
+        push(out, '\n')
+    }
+}
+
+fn ring_empty(s: &mut Sink) {
+    while len(s.lines) > 0 {
+        let x = pop(s.lines)
+    }
+    s.ring_head = 0
+}
+
+fn sink_accept(s: &mut Sink, r: &Record, rank: i32, line: &mut bytes) {
+    if rank < s.min_rank { return }
+    s.stats.records = s.stats.records + 1
+    if s.kind == 0 { return }
+    if s.kind == 4 {
+        push(s.records, record_clone(r))
+        return
+    }
+    clear(line)
+    format_record(r, s.format, s.color, &s.template, line)
+    if s.kind == 3 {
+        ring_store(s, line)
+        if rank >= s.trigger_rank && s.dump_fd >= 0 {
+            clear(line)
+            ring_collect(s, line)
+            if write_fully(s.dump_fd, line) {
+                s.stats.bytes = s.stats.bytes + (len(line) as i64)
+            } else {
+                s.stats.write_errors = s.stats.write_errors + 1
+            }
+            ring_empty(s)
+        }
+        return
+    }
+    let held = len(s.buf)
+    if s.stalled && (held > s.pending_limit || len(line) + 1 > s.pending_limit - held) {
+        s.stats.dropped = s.stats.dropped + 1
+        return
+    }
+    std::append_bytes(&mut s.buf, line)
+    push(s.buf, '\n')
+    s.buf_records = s.buf_records + 1
+    if s.buf_limit <= 0 || len(s.buf) >= s.buf_limit || rank >= s.flush_rank || s.stalled {
+        sink_flush(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logger
+// ---------------------------------------------------------------------------
+
+fn default_redact() -> [bytes] {
+    var keys: [bytes] = seq_new()
+    push(keys, std::bytes_from_str("password"))
+    push(keys, std::bytes_from_str("passwd"))
+    push(keys, std::bytes_from_str("secret"))
+    push(keys, std::bytes_from_str("token"))
+    push(keys, std::bytes_from_str("access_token"))
+    push(keys, std::bytes_from_str("refresh_token"))
+    push(keys, std::bytes_from_str("authorization"))
+    push(keys, std::bytes_from_str("cookie"))
+    push(keys, std::bytes_from_str("set-cookie"))
+    push(keys, std::bytes_from_str("api_key"))
+    push(keys, std::bytes_from_str("apikey"))
+    push(keys, std::bytes_from_str("private_key"))
+    return keys
+}
+
+/// A logger with no sinks: threshold `Info`, uptime timestamps, the default redaction keys and the default limits.
+pub fn logger_empty() -> Logger {
+    var ctx = record_new(Level::Info, "")
+    ctx.max_fields = 2147483647
+    ctx.max_data = 2147483647
+    return Logger {
+        rank: 2,
+        default_rank: 2,
+        rules: seq_new(),
+        name: seq_new(),
+        ctx: ctx,
+        scopes: seq_new(),
+        version: 1,
+        slots: seq_new(),
+        next_id: 0,
+        sinks: seq_new(),
+        pool: seq_new(),
+        clock: Clock { manual: false, manual_ms: 0, start_ms: net::monotonic_millis(), has_unix: false, unix_base: 0 },
+        timestamps: true,
+        redact: default_redact(),
+        max_value: 8192,
+        max_fields: 64,
+        max_data: 65536,
+        samplers: std::map_new(),
+        emitted: 0,
+    }
+}
+
+/// A logger with one sink.
+pub fn logger_with(sink: Sink) -> Logger {
+    var log = logger_empty()
+    push(log.sinks, sink)
+    return log
+}
+
+/// A logger that writes the console format to standard error (see `sink_stderr`).
+pub fn logger() -> Logger {
+    return logger_with(sink_stderr())
+}
+
+/// Add a sink to a logger and return its id (its index in `log.sinks`).
+pub fn add_sink(log: &mut Logger, sink: Sink) -> i32 {
+    push(log.sinks, sink)
+    return len(log.sinks) - 1
+}
+
+/// Change the level of sink `id`; an unknown id is ignored.
+pub fn set_sink_level(log: &mut Logger, id: i32, level: Level) {
+    if id < 0 || id >= len(log.sinks) { return }
+    log.sinks[id].min_rank = level_rank(level)
+}
+
+/// The counters of sink `id` (all zero for an unknown id).
+pub fn sink_stats(log: &Logger, id: i32) -> SinkStats {
+    if id < 0 || id >= len(log.sinks) {
+        return SinkStats { records: 0, bytes: 0, write_errors: 0, dropped: 0, blocked: 0, rotations: 0, rotate_errors: 0 }
+    }
+    return log.sinks[id].stats
+}
+
+/// The number of bytes sink `id` is holding in its write buffer.
+pub fn sink_pending(log: &Logger, id: i32) -> i32 {
+    if id < 0 || id >= len(log.sinks) { return 0 }
+    let s = &log.sinks[id]
+    return len(s.buf)
+}
+
+/// Write out every sink's buffer. Call it before `proc::fork` (a child would otherwise write the same buffered bytes again) and before the program ends.
+pub fn flush(log: &mut Logger) {
+    for i in 0..len(log.sinks) {
+        let s = &mut log.sinks[i]
+        sink_flush(s)
+    }
+}
+
+/// Flush every sink and close the files that file sinks opened. The logger still works afterwards: a file sink reopens its file at the next write.
+pub fn close(log: &mut Logger) {
+    for i in 0..len(log.sinks) {
+        let s = &mut log.sinks[i]
+        sink_flush(s)
+        if s.kind == 2 && s.fd >= 0 {
+            let c = fs::close_fd(s.fd)
+            s.fd = -1
+        }
+    }
+}
+
+// --- clock ---
+
+fn mono_now(log: &Logger) -> i64 {
+    if log.clock.manual { return log.clock.manual_ms }
+    return net::monotonic_millis()
+}
+
+/// Tell the logger the wall-clock time now, as Unix milliseconds. Records then carry RFC 3339 UTC timestamps, advanced by the monotonic clock.
+pub fn set_unix_time(log: &mut Logger, unix_ms: i64) {
+    let now = mono_now(log)
+    log.clock.has_unix = true
+    log.clock.unix_base = unix_ms - now
+}
+
+/// Forget the wall-clock time: records carry uptime again.
+pub fn clear_unix_time(log: &mut Logger) {
+    log.clock.has_unix = false
+}
+
+/// Turn timestamps on records on or off (on by default).
+pub fn set_timestamps(log: &mut Logger, on: bool) {
+    log.timestamps = on
+}
+
+/// Take the monotonic clock under program control and set it to `mono_ms`, for tests and replay. The logger's uptime origin moves to `mono_ms` unless a manual clock was already set.
+pub fn clock_manual(log: &mut Logger, mono_ms: i64) {
+    if !log.clock.manual {
+        log.clock.manual = true
+        log.clock.start_ms = mono_ms
+        if log.clock.has_unix {
+            let real = net::monotonic_millis()
+            log.clock.unix_base = log.clock.unix_base + real - mono_ms
+        }
+    }
+    log.clock.manual_ms = mono_ms
+}
+
+/// Advance a manual clock by `ms` milliseconds (it never goes backwards); no effect on the real clock.
+pub fn clock_advance(log: &mut Logger, ms: i64) {
+    if log.clock.manual && ms > 0 { log.clock.manual_ms = log.clock.manual_ms + ms }
+}
+
+/// Milliseconds since the logger was made.
+pub fn uptime_ms(log: &Logger) -> i64 {
+    return mono_now(log) - log.clock.start_ms
+}
+
+/// The current Unix time in milliseconds, when `set_unix_time` was called.
+pub fn unix_ms(log: &Logger) -> Option<i64> {
+    if !log.clock.has_unix { return Option::None }
+    return Option::Some(log.clock.unix_base + mono_now(log))
+}
+
+// --- levels and components ---
+
+fn rank_for(log: &Logger, name: &[u8]) -> i32 {
+    var best = -1
+    var rank = log.default_rank
+    let n = len(name)
+    for i in 0..len(log.rules) {
+        let rule = &log.rules[i]
+        let k = len(rule.name)
+        if k > best && k <= n && std::bytes_eq(&rule.name, name[0:k]) && (k == n || name[k] == '.') {
+            best = k
+            rank = rule.rank
+        }
+    }
+    return rank
+}
+
+fn refresh_rank(log: &mut Logger) {
+    let rank = rank_for(log, &log.name)
+    log.rank = rank
+}
+
+/// Set the default threshold: records below it are not made. Per-component rules from `set_levels` stay.
+pub fn set_level(log: &mut Logger, level: Level) {
+    log.default_rank = level_rank(level)
+    refresh_rank(log)
+}
+
+/// Whether a record at `level` would be made by this logger now.
+pub fn enabled(log: &Logger, level: Level) -> bool {
+    let rank = level_rank(level)
+    return rank >= log.rank && rank < 6
+}
+
+/// Set levels from a spec such as `info,db=debug,http.client=warn`, replacing the default threshold (if the spec names one) and all component rules.
+/// Items are separated by commas; spaces around an item are ignored and
+/// empty items are skipped. An item without `=` is the default level; `name=level`
+/// sets the level of the component `name` and of every component below it
+/// (`db` covers `db` and `db.pool`; the longest matching rule wins). Level
+/// names are those of `parse_level`. On an error nothing changes. Returns
+/// the number of component rules.
+pub fn set_levels_bytes(log: &mut Logger, spec: &[u8]) -> Result<i32, SpecError> {
+    let n = len(spec)
+    var rules: [Rule] = seq_new()
+    var default_rank = log.default_rank
+    var start = 0
+    while start <= n {
+        var end = start
+        while end < n && spec[end] != ',' {
+            end += 1
+        }
+        var a = start
+        var b = end
+        while a < b && is_space(spec[a]) {
+            a += 1
+        }
+        while b > a && is_space(spec[b - 1]) {
+            b -= 1
+        }
+        if b > a {
+            var eq = a
+            while eq < b && spec[eq] != '=' {
+                eq += 1
+            }
+            if eq == b {
+                let rank = parse_rank(spec[a:b])
+                if rank < 0 { return Result::Err(SpecError::BadLevel(a)) }
+                default_rank = rank
+            } else {
+                var ke = eq
+                while ke > a && is_space(spec[ke - 1]) {
+                    ke -= 1
+                }
+                var vs = eq + 1
+                while vs < b && is_space(spec[vs]) {
+                    vs += 1
+                }
+                if ke == a { return Result::Err(SpecError::EmptyName(a)) }
+                let rank = parse_rank(spec[vs:b])
+                if rank < 0 { return Result::Err(SpecError::BadLevel(a)) }
+                push(rules, Rule { name: std::clone_bytes(spec[a:ke]), rank: rank })
+            }
+        }
+        start = end + 1
+    }
+    let count = len(rules)
+    log.rules = rules
+    log.default_rank = default_rank
+    refresh_rank(log)
+    return Result::Ok(count)
+}
+
+/// `set_levels_bytes` for a spec given as text.
+pub fn set_levels(log: &mut Logger, spec: &str) -> Result<i32, SpecError> {
+    let b = std::bytes_from_str(spec)
+    return set_levels_bytes(log, &b)
+}
+
+/// Set the logger's component name (shown as `logger`), and with it the threshold that the level rules give that component. An empty name removes it.
+pub fn set_name(log: &mut Logger, name: &str) {
+    clear(&mut log.name)
+    put_text_str(&mut log.name, name, 256)
+    refresh_rank(log)
+    log.version = log.version + 1
+}
+
+// --- redaction and limits ---
+
+fn is_secret_key(log: &Logger, key: &str) -> bool {
+    let n = len(key)
+    for i in 0..len(log.redact) {
+        let rk = &log.redact[i]
+        if len(rk) == n {
+            var same = true
+            for j in 0..n {
+                if std::ascii_lower(key[j]) != rk[j] {
+                    same = false
+                    break
+                }
+            }
+            if same { return true }
+        }
+    }
+    return false
+}
+
+/// Add a key to the redaction list: a field with this key (ASCII case ignored) is stored without its value and shown as `***`.
+/// The default list is `password`, `passwd`, `secret`, `token`,
+/// `access_token`, `refresh_token`, `authorization`, `cookie`,
+/// `set-cookie`, `api_key`, `apikey` and `private_key`.
+pub fn redact_key(log: &mut Logger, key: &str) {
+    var k = std::bytes_from_str(key)
+    std::bytes_lower_ascii(&mut k)
+    push(log.redact, k)
+}
+
+/// Empty the redaction list, the defaults included.
+pub fn redact_clear(log: &mut Logger) {
+    log.redact = seq_new()
+}
+
+/// Set the size limits of records made from now on: bytes of one value or message (at least 16), fields per record (at least 1), and bytes of keys and values together (at least 64).
+/// A longer value is cut and marked `...[+N bytes]`. A field that does not
+/// fit is left out, and the record gets an integer field `dropped_fields`.
+pub fn set_limits(log: &mut Logger, max_value: i32, max_fields: i32, max_data: i32) {
+    log.max_value = max_value
+    if max_value < 16 { log.max_value = 16 }
+    log.max_fields = max_fields
+    if max_fields < 1 { log.max_fields = 1 }
+    log.max_data = max_data
+    if max_data < 64 { log.max_data = 64 }
+    log.ctx.max_value = log.max_value
+    log.version = log.version + 1
+}
+
+// --- context ---
+
+/// Attach a text field to the logger: it appears on every record from now on, before the record's own fields.
+pub fn with_str(log: &mut Logger, key: &str, value: &str) {
+    if is_secret_key(log, key) {
+        add_number_str(&mut log.ctx, key, Kind::Redacted, 0, 0.0)
+    } else {
+        add_str_str(&mut log.ctx, key, value)
+    }
+    log.version = log.version + 1
+}
+
+/// `with_str` for a value given as bytes.
+pub fn with_text(log: &mut Logger, key: &str, value: &[u8]) {
+    if is_secret_key(log, key) {
+        add_number_str(&mut log.ctx, key, Kind::Redacted, 0, 0.0)
+    } else {
+        add_text_str(&mut log.ctx, key, Kind::Str, value)
+    }
+    log.version = log.version + 1
+}
+
+/// Attach an integer field to the logger.
+pub fn with_int(log: &mut Logger, key: &str, value: i64) {
+    if is_secret_key(log, key) {
+        add_number_str(&mut log.ctx, key, Kind::Redacted, 0, 0.0)
+    } else {
+        add_number_str(&mut log.ctx, key, Kind::Int, value, 0.0)
+    }
+    log.version = log.version + 1
+}
+
+/// Attach a boolean field to the logger.
+pub fn with_bool(log: &mut Logger, key: &str, value: bool) {
+    var v: i64 = 0
+    if value { v = 1 }
+    if is_secret_key(log, key) {
+        add_number_str(&mut log.ctx, key, Kind::Redacted, 0, 0.0)
+    } else {
+        add_number_str(&mut log.ctx, key, Kind::Bool, v, 0.0)
+    }
+    log.version = log.version + 1
+}
+
+/// Attach the process id as the integer field `pid`.
+pub fn with_pid(log: &mut Logger) {
+    with_int(log, "pid", proc::self_pid() as i64)
+}
+
+/// Open a scope: remember the context fields and the component name, so that `scope_end` can restore them. Scopes nest.
+pub fn scope_begin(log: &mut Logger) {
+    let saved = Scope {
+        nfields: len(log.ctx.fields),
+        ndata: len(log.ctx.data),
+        name: std::clone_bytes(&log.name),
+        rank: log.rank,
+    }
+    push(log.scopes, saved)
+}
+
+/// Open a scope and set the component name in it: a cheap child logger. `scope_end` returns to the parent.
+pub fn scope_named(log: &mut Logger, name: &str) {
+    scope_begin(log)
+    set_name(log, name)
+}
+
+/// Close the innermost scope: context fields added since `scope_begin` are removed and the component name is restored. Without an open scope it does nothing.
+pub fn scope_end(log: &mut Logger) {
+    match pop(log.scopes) {
+        Some(saved) => {
+            while len(log.ctx.fields) > saved.nfields {
+                let x = pop(log.ctx.fields)
+            }
+            while len(log.ctx.data) > saved.ndata {
+                let y = pop(log.ctx.data)
+            }
+            clear(&mut log.name)
+            std::append_bytes(&mut log.name, &saved.name)
+            refresh_rank(log)
+            log.version = log.version + 1
+        }
+        None => { }
+    }
+}
+
+/// The number of open scopes.
+pub fn scope_depth(log: &Logger) -> i32 {
+    return len(log.scopes)
+}
+
+// --- events ---
+
+fn off_event() -> Event {
+    return Event { on: false, slot: -1, id: 0 }
+}
+
+// Make a record ready for the next event: empty, with the logger's name,
+// context fields and limits.
+fn prepare(r: &mut Record, log: &Logger) {
+    record_reset(r)
+    r.max_value = log.max_value
+    r.max_fields = log.max_fields
+    r.max_data = log.max_data
+    std::append_bytes(&mut r.name, &log.name)
+    std::append_bytes(&mut r.data, &log.ctx.data)
+    for f in &log.ctx.fields {
+        push(r.fields, *f)
+    }
+}
+
+fn new_slot(log: &Logger) -> Slot {
+    var s = Slot { id: 0, busy: false, rank: 0, version: log.version, rec: record_new(Level::Info, "") }
+    prepare(&mut s.rec, log)
+    return s
+}
+
+// Bring slot `k` up to date with the logger's context.
+fn refresh_slot(log: &mut Logger, k: i32) {
+    let last = len(log.slots) - 1
+    swap(log.slots, k, last)
+    match pop(log.slots) {
+        Some(taken) => {
+            var s = taken
+            prepare(&mut s.rec, log)
+            s.version = log.version
+            push(log.slots, s)
+        }
+        None => { }
+    }
+    swap(log.slots, k, last)
+}
+
+fn open_event(log: &mut Logger, level: Level, rank: i32) -> Event {
+    var k = -1
+    let count = len(log.slots)
+    for i in 0..count {
+        if !log.slots[i].busy {
+            k = i
+            break
+        }
+    }
+    if k < 0 {
+        if count < 8 {
+            let s = new_slot(log)
+            push(log.slots, s)
+            k = count
+        } else {
+            // Every slot is taken by an event that was never emitted:
+            // reuse the oldest.
+            k = 0
+            for i in 1..count {
+                if log.slots[i].id < log.slots[k].id { k = i }
+            }
+            log.slots[k].version = 0
+        }
+    }
+    if log.slots[k].version != log.version { refresh_slot(log, k) }
+    if log.next_id >= 2147483647 { log.next_id = 0 }
+    log.next_id = log.next_id + 1
+    let id = log.next_id
+    var time_kind = 0
+    var time_ms: i64 = 0
+    if log.timestamps {
+        let now = mono_now(log)
+        if log.clock.has_unix {
+            time_kind = 2
+            time_ms = log.clock.unix_base + now
+        } else {
+            time_kind = 1
+            time_ms = now - log.clock.start_ms
+        }
+    }
+    {
+        let s = &mut log.slots[k]
+        s.id = id
+        s.busy = true
+        s.rank = rank
+        s.rec.level = level
+        s.rec.time_kind = time_kind
+        s.rec.time_ms = time_ms
+    }
+    return Event { on: true, slot: k, id: id }
+}
+
+/// Start a record at `level` with a message. Add fields with `str`, `int` and the others, then hand it to `emit`.
+/// When the level is below the logger's threshold the returned event is
+/// off (`e.on` is false) and nothing was done. An event that is never
+/// emitted is simply reused later.
+pub fn event(log: &mut Logger, level: Level, msg: &str) -> Event {
+    let rank = level_rank(level)
+    if rank < log.rank || rank > 5 { return off_event() }
+    let e = open_event(log, level, rank)
+    {
+        let s = &mut log.slots[e.slot]
+        let limit = s.rec.max_value
+        put_text_str(&mut s.rec.msg, msg, limit)
+    }
+    return e
+}
+
+/// `event` for a message given as bytes (shown as UTF-8, ill-formed sequences as U+FFFD).
+pub fn event_bytes(log: &mut Logger, level: Level, msg: &[u8]) -> Event {
+    let rank = level_rank(level)
+    if rank < log.rank || rank > 5 { return off_event() }
+    let e = open_event(log, level, rank)
+    {
+        let s = &mut log.slots[e.slot]
+        let limit = s.rec.max_value
+        put_text(&mut s.rec.msg, msg, limit, false)
+    }
+    return e
+}
+
+fn live(log: &Logger, e: Event) -> bool {
+    if !e.on || e.slot < 0 || e.slot >= len(log.slots) { return false }
+    return log.slots[e.slot].id == e.id && log.slots[e.slot].busy
+}
+
+/// Add a text field to an event.
+pub fn str(log: &mut Logger, e: Event, key: &str, value: &str) {
+    if !e.on { return }
+    if !live(log, e) { return }
+    let hide = is_secret_key(log, key)
+    let s = &mut log.slots[e.slot]
+    if hide {
+        add_number_str(&mut s.rec, key, Kind::Redacted, 0, 0.0)
+    } else {
+        add_str_str(&mut s.rec, key, value)
+    }
+}
+
+/// Add a text field whose value is bytes (shown as UTF-8, ill-formed sequences as U+FFFD).
+pub fn text(log: &mut Logger, e: Event, key: &str, value: &[u8]) {
+    if !e.on { return }
+    if !live(log, e) { return }
+    let hide = is_secret_key(log, key)
+    let s = &mut log.slots[e.slot]
+    if hide {
+        add_number_str(&mut s.rec, key, Kind::Redacted, 0, 0.0)
+    } else {
+        add_text_str(&mut s.rec, key, Kind::Str, value)
+    }
+}
+
+/// Add an error-text field (kind `Error`: as text, and red in the coloured console format).
+pub fn err(log: &mut Logger, e: Event, key: &str, value: &[u8]) {
+    if !e.on { return }
+    if !live(log, e) { return }
+    let hide = is_secret_key(log, key)
+    let s = &mut log.slots[e.slot]
+    if hide {
+        add_number_str(&mut s.rec, key, Kind::Redacted, 0, 0.0)
+    } else {
+        add_text_str(&mut s.rec, key, Kind::Error, value)
+    }
+}
+
+/// Add a binary field, shown as lowercase hex.
+pub fn bytes(log: &mut Logger, e: Event, key: &str, value: &[u8]) {
+    if !e.on { return }
+    if !live(log, e) { return }
+    let hide = is_secret_key(log, key)
+    let s = &mut log.slots[e.slot]
+    if hide {
+        add_number_str(&mut s.rec, key, Kind::Redacted, 0, 0.0)
+    } else {
+        add_bytes_str(&mut s.rec, key, value)
+    }
+}
+
+fn number(log: &mut Logger, e: Event, key: &str, kind: Kind, i: i64, f: f64) {
+    if !live(log, e) { return }
+    let hide = is_secret_key(log, key)
+    let s = &mut log.slots[e.slot]
+    if hide {
+        add_number_str(&mut s.rec, key, Kind::Redacted, 0, 0.0)
+    } else {
+        add_number_str(&mut s.rec, key, kind, i, f)
+    }
+}
+
+/// Add an integer field to an event.
+pub fn int(log: &mut Logger, e: Event, key: &str, value: i64) {
+    if !e.on { return }
+    number(log, e, key, Kind::Int, value, 0.0)
+}
+
+/// Add a float field to an event.
+pub fn float(log: &mut Logger, e: Event, key: &str, value: f64) {
+    if !e.on { return }
+    number(log, e, key, Kind::Float, 0, value)
+}
+
+/// Add a boolean field to an event.
+pub fn bool(log: &mut Logger, e: Event, key: &str, value: bool) {
+    if !e.on { return }
+    var v: i64 = 0
+    if value { v = 1 }
+    number(log, e, key, Kind::Bool, v, 0.0)
+}
+
+/// Add a duration field, given in milliseconds, to an event.
+pub fn duration_ms(log: &mut Logger, e: Event, key: &str, ms: i64) {
+    if !e.on { return }
+    number(log, e, key, Kind::Duration, ms, 0.0)
+}
+
+/// Add the time since `start_ms` (a monotonic time from `timer_start`) as a duration field.
+pub fn elapsed(log: &mut Logger, e: Event, key: &str, start_ms: i64) {
+    if !e.on { return }
+    let now = mono_now(log)
+    number(log, e, key, Kind::Duration, now - start_ms, 0.0)
+}
+
+/// Add a secret field: the value is never stored, and the field is shown as `***`.
+pub fn secret(log: &mut Logger, e: Event, key: &str, value: &str) {
+    if !e.on { return }
+    if !live(log, e) { return }
+    let s = &mut log.slots[e.slot]
+    add_number_str(&mut s.rec, key, Kind::Redacted, 0, 0.0)
+}
+
+fn dispatch(log: &mut Logger, r: &Record, rank: i32) {
+    var line: bytes = seq_new()
+    match pop(log.pool) {
+        Some(b) => { line = b }
+        None => { }
+    }
+    for i in 0..len(log.sinks) {
+        let s = &mut log.sinks[i]
+        sink_accept(s, r, rank, &mut line)
+    }
+    if len(line) <= 65536 { push(log.pool, line) }
+    log.emitted = log.emitted + 1
+}
+
+/// Send an event to every sink that accepts its level, and release it. An off or stale event is ignored.
+pub fn emit(log: &mut Logger, e: Event) {
+    if !e.on { return }
+    if !live(log, e) { return }
+    let last = len(log.slots) - 1
+    swap(log.slots, e.slot, last)
+    match pop(log.slots) {
+        Some(taken) => {
+            var s = taken
+            record_finish(&mut s.rec)
+            dispatch(log, &s.rec, s.rank)
+            s.busy = false
+            prepare(&mut s.rec, log)
+            s.version = log.version
+            push(log.slots, s)
+        }
+        None => { }
+    }
+    swap(log.slots, e.slot, last)
+}
+
+/// Drop an event without emitting it.
+pub fn cancel(log: &mut Logger, e: Event) {
+    if !live(log, e) { return }
+    log.slots[e.slot].busy = false
+    log.slots[e.slot].version = 0
+}
+
+/// Send a record built by the program (with `record_new` and the `add_*` functions, or by a parser) to the sinks, if its level passes the logger's threshold. The record is used as it is: no context fields, time or redaction are added.
+pub fn emit_record(log: &mut Logger, r: &Record) {
+    let rank = level_rank(r.level)
+    if rank < log.rank || rank > 5 { return }
+    dispatch(log, r, rank)
+}
+
+/// Log a message at `level`.
+pub fn log(log: &mut Logger, level: Level, msg: &str) {
+    let rank = level_rank(level)
+    if rank < log.rank || rank > 5 { return }
+    let e = event(log, level, msg)
+    emit(log, e)
+}
+
+/// Log a message given as bytes at `level`.
+pub fn log_bytes(log: &mut Logger, level: Level, msg: &[u8]) {
+    let rank = level_rank(level)
+    if rank < log.rank || rank > 5 { return }
+    let e = event_bytes(log, level, msg)
+    emit(log, e)
+}
+
+/// Log a message at `Trace`.
+pub fn trace(log: &mut Logger, msg: &str) {
+    if log.rank > 0 { return }
+    let e = event(log, Level::Trace, msg)
+    emit(log, e)
+}
+
+/// Log a message at `Debug`.
+pub fn debug(log: &mut Logger, msg: &str) {
+    if log.rank > 1 { return }
+    let e = event(log, Level::Debug, msg)
+    emit(log, e)
+}
+
+/// Log a message at `Info`.
+pub fn info(log: &mut Logger, msg: &str) {
+    if log.rank > 2 { return }
+    let e = event(log, Level::Info, msg)
+    emit(log, e)
+}
+
+/// Log a message at `Warn`.
+pub fn warn(log: &mut Logger, msg: &str) {
+    if log.rank > 3 { return }
+    let e = event(log, Level::Warn, msg)
+    emit(log, e)
+}
+
+/// Log a message at `Error`.
+pub fn error(log: &mut Logger, msg: &str) {
+    if log.rank > 4 { return }
+    let e = event(log, Level::Error, msg)
+    emit(log, e)
+}
+
+/// Log a message at `Fatal` and flush every sink. It does not end the program: return from `main` or call `proc::exit_now` yourself.
+pub fn fatal(log: &mut Logger, msg: &str) {
+    if log.rank <= 5 {
+        let e = event(log, Level::Fatal, msg)
+        emit(log, e)
+    }
+    flush(log)
+}
+
+/// The monotonic time now in milliseconds, by the logger's clock: the start of a span to measure with `timer_ms`, `elapsed` or `observe_ms`.
+pub fn timer_start(log: &Logger) -> i64 {
+    return mono_now(log)
+}
+
+/// Milliseconds since `start_ms`, a value from `timer_start`.
+pub fn timer_ms(log: &Logger, start_ms: i64) -> i64 {
+    return mono_now(log) - start_ms
+}
+
+// ---------------------------------------------------------------------------
+// Sampling and rate limits
+// ---------------------------------------------------------------------------
+
+/// The largest number of distinct sampling and rate-limiting keys a logger tracks (4096); records with further new keys share the state of the empty key.
+pub fn max_sampler_keys() -> i32 {
+    return 4096
+}
+
+fn sampler_at(log: &mut Logger, key: &str) -> i32 {
+    let at = std::map_index_str(&log.samplers, key)
+    if at >= 0 { return at }
+    let fresh = Sampler { seen: 0, suppressed: 0, total: 0, tokens: 0, last_ms: 0, started: false }
+    if std::map_len(&log.samplers) >= max_sampler_keys() {
+        let empty: bytes = seq_new()
+        return std::map_index_or_put(&mut log.samplers, &empty, fresh)
+    }
+    let k = std::bytes_from_str(key)
+    return std::map_index_or_put(&mut log.samplers, &k, fresh)
+}
+
+// Count a held-back record for sampler `at`.
+fn sampler_hold(log: &mut Logger, at: i32) {
+    let s = &mut log.samplers.values[at]
+    s.suppressed = s.suppressed + 1
+    s.total = s.total + 1
+}
+
+// Start the event of a record that was let through, with the count of
+// records held back before it.
+fn sampled_open(log: &mut Logger, level: Level, msg: &str, at: i32) -> Event {
+    var held: i64 = 0
+    {
+        let s = &mut log.samplers.values[at]
+        held = s.suppressed
+        s.suppressed = 0
+    }
+    let e = event(log, level, msg)
+    if held > 0 { int(log, e, "suppressed", held) }
+    return e
+}
+
+/// `event`, sampled: of the records with this `key`, the 1st, the `every + 1`th, the `2 * every + 1`th and so on are made; the others are counted and the event is off.
+/// A record that is let through after some were held back gets an integer
+/// field `suppressed` with their number. `every <= 1` lets every record
+/// through. A record below the threshold is not counted at all.
+pub fn event_sampled(log: &mut Logger, level: Level, key: &str, every: i64, msg: &str) -> Event {
+    let rank = level_rank(level)
+    if rank < log.rank || rank > 5 { return off_event() }
+    let at = sampler_at(log, key)
+    var pass = true
+    {
+        let s = &mut log.samplers.values[at]
+        if every > 1 && s.seen % every != 0 { pass = false }
+        s.seen = s.seen + 1
+    }
+    if !pass {
+        sampler_hold(log, at)
+        return off_event()
+    }
+    return sampled_open(log, level, msg, at)
+}
+
+/// `event`, rate-limited by a token bucket per `key`: at most `burst` records at once, refilled at `per_second` records a second; a record over the limit is counted and its event is off.
+/// The bucket starts full. `per_second` is clamped to 0 through 1000000
+/// (0: only the first `burst` records ever pass) and `burst` to 1 through
+/// 1000000. A record let through after some were held back gets an integer
+/// field `suppressed` with their number; `report_suppressed` reports the
+/// rest. Time is the logger's monotonic clock (see `clock_manual`).
+pub fn event_limited(log: &mut Logger, level: Level, key: &str, per_second: i64, burst: i64, msg: &str) -> Event {
+    let rank = level_rank(level)
+    if rank < log.rank || rank > 5 { return off_event() }
+    var rate = per_second
+    if rate < 0 { rate = 0 }
+    if rate > 1000000 { rate = 1000000 }
+    var cap = burst
+    if cap < 1 { cap = 1 }
+    if cap > 1000000 { cap = 1000000 }
+    cap = cap * 1000
+    let now = mono_now(log)
+    let at = sampler_at(log, key)
+    var pass = false
+    {
+        let s = &mut log.samplers.values[at]
+        s.seen = s.seen + 1
+        if !s.started {
+            s.started = true
+            s.tokens = cap
+        } else if now > s.last_ms && rate > 0 {
+            let gap = now - s.last_ms
+            if gap >= cap / rate + 1 {
+                s.tokens = cap
+            } else {
+                s.tokens = s.tokens + gap * rate
+                if s.tokens > cap { s.tokens = cap }
+            }
+        }
+        if s.tokens > cap { s.tokens = cap }
+        s.last_ms = now
+        if s.tokens >= 1000 {
+            s.tokens = s.tokens - 1000
+            pass = true
+        }
+    }
+    if !pass {
+        sampler_hold(log, at)
+        return off_event()
+    }
+    return sampled_open(log, level, msg, at)
+}
+
+/// The number of records held back for `key` since the logger was made (0 for a key never used).
+pub fn suppressed_total(log: &Logger, key: &str) -> i64 {
+    let at = std::map_index_str(&log.samplers, key)
+    if at < 0 { return 0 }
+    let s = &log.samplers.values[at]
+    return s.total
+}
+
+/// Emit one record at `level` for every key with records held back since its last record went through: message `suppressed records`, fields `key` and `suppressed`. Returns the number of records emitted.
+/// Call it now and then, or before the program ends, so that a burst that
+/// stopped is still reported. The counts are reset even when `level` is
+/// below the threshold.
+pub fn report_suppressed(log: &mut Logger, level: Level) -> i32 {
+    var made = 0
+    for i in 0..std::map_len(&log.samplers) {
+        var held: i64 = 0
+        {
+            let s = &mut log.samplers.values[i]
+            held = s.suppressed
+            s.suppressed = 0
+        }
+        if held > 0 {
+            let key = std::clone_bytes(&log.samplers.keys[i])
+            let e = event(log, level, "suppressed records")
+            text(log, e, "key", &key)
+            int(log, e, "suppressed", held)
+            if e.on { made += 1 }
+            emit(log, e)
+        }
+    }
+    return made
+}
+
+// ---------------------------------------------------------------------------
+// Capture and ring access
+// ---------------------------------------------------------------------------
+
+fn sink_is(log: &Logger, id: i32, kind: i32) -> bool {
+    if id < 0 || id >= len(log.sinks) { return false }
+    return log.sinks[id].kind == kind
+}
+
+/// The number of records held by capture sink `id` (0 when `id` is not a capture sink).
+pub fn captured_count(log: &Logger, id: i32) -> i32 {
+    if !sink_is(log, id, 4) { return 0 }
+    let s = &log.sinks[id]
+    return len(s.records)
+}
+
+/// A copy of record `index` (0 is the oldest) of capture sink `id`, if there is one.
+pub fn captured(log: &Logger, id: i32, index: i32) -> Option<Record> {
+    if !sink_is(log, id, 4) { return Option::None }
+    let s = &log.sinks[id]
+    if index < 0 || index >= len(s.records) { return Option::None }
+    let r = &s.records[index]
+    return Option::Some(record_clone(r))
+}
+
+/// Append record `index` of capture sink `id` in the given format (no newline); false when there is no such record.
+pub fn captured_text(log: &Logger, id: i32, index: i32, format: Format, out: &mut bytes) -> bool {
+    if !sink_is(log, id, 4) { return false }
+    let s = &log.sinks[id]
+    if index < 0 || index >= len(s.records) { return false }
+    let r = &s.records[index]
+    let none: bytes = seq_new()
+    format_record(r, format, false, &none, out)
+    return true
+}
+
+/// Forget the records of capture sink `id`.
+pub fn captured_clear(log: &mut Logger, id: i32) {
+    if !sink_is(log, id, 4) { return }
+    let s = &mut log.sinks[id]
+    while len(s.records) > 0 {
+        let x = pop(s.records)
+    }
+}
+
+/// The number of lines held by ring sink `id` (0 when `id` is not a ring sink).
+pub fn ring_count(log: &Logger, id: i32) -> i32 {
+    if !sink_is(log, id, 3) { return 0 }
+    let s = &log.sinks[id]
+    return len(s.lines)
+}
+
+/// Append the lines of ring sink `id`, oldest first, each ending in a newline; returns the number of lines.
+pub fn ring_snapshot(log: &Logger, id: i32, out: &mut bytes) -> i32 {
+    if !sink_is(log, id, 3) { return 0 }
+    let s = &log.sinks[id]
+    ring_collect(s, out)
+    return len(s.lines)
+}
+
+/// Write the lines of ring sink `id` to `fd`, oldest first, and empty the ring. False when `id` is not a ring sink or the write failed (the failure is counted and the ring is emptied anyway).
+pub fn ring_dump(log: &mut Logger, id: i32, fd: i32) -> bool {
+    if !sink_is(log, id, 3) { return false }
+    let s = &mut log.sinks[id]
+    var all: bytes = seq_new()
+    ring_collect(s, &mut all)
+    let ok = write_fully(fd, &all)
+    if ok {
+        s.stats.bytes = s.stats.bytes + (len(all) as i64)
+    } else {
+        s.stats.write_errors = s.stats.write_errors + 1
+    }
+    ring_empty(s)
+    return ok
+}
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+/// The type of a metric family.
+pub enum MetricKind {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+/// Why a metric could not be registered.
+///   - `BadName`: the name is not `[a-zA-Z_:][a-zA-Z0-9_:]*`;
+///   - `DuplicateName`: a family with that name exists (the `_bucket`,
+///     `_sum` and `_count` names of a histogram count too);
+///   - `BadLabelName(i)`: label `i` is not `[a-zA-Z_][a-zA-Z0-9_]*`, starts
+///     with `__`, or is `le` on a histogram;
+///   - `DuplicateLabel(i)`: label `i` repeats an earlier one;
+///   - `BadBuckets(i)`: bound `i` is NaN or `-Inf`, is not above the one
+///     before, or is `+Inf` but not the last;
+///   - `TooMany`: the `Metrics` already holds 10000 families.
+pub enum MetricError {
+    BadName,
+    DuplicateName,
+    BadLabelName(i32),
+    DuplicateLabel(i32),
+    BadBuckets(i32),
+    TooMany,
+}
+
+/// A metric family: a name, help text, a type, label names, histogram bucket bounds (without `+Inf`) and the ids of its series in creation order.
+pub struct Family {
+    name: bytes,
+    help: bytes,
+    kind: MetricKind,
+    labels: [bytes],
+    bounds: [f64],
+    series: [i32],
+}
+
+/// One time series: its family, label values, and its value (a counter or gauge), or a histogram's observation count, sum and per-bucket counts (not cumulative).
+pub struct Series {
+    family: i32,
+    values: [bytes],
+    value: f64,
+    count: i64,
+    sum: f64,
+    buckets: [i64],
+}
+
+/// A set of metrics. Families and series are referred to by `i32` ids; an operation given a bad id does nothing.
+/// `refused` counts series not made because the limit `max_series` was
+/// reached (10000 by default; see `set_max_series`).
+pub struct Metrics {
+    families: [Family],
+    series: [Series],
+    index: Map<i32>,
+    names: Map<i32>,
+    max_series: i32,
+    refused: i64,
+}
+
+/// An empty set of metrics.
+pub fn metrics_new() -> Metrics {
+    return Metrics {
+        families: seq_new(),
+        series: seq_new(),
+        index: std::map_new(),
+        names: std::map_new(),
+        max_series: 10000,
+        refused: 0,
+    }
+}
+
+/// Set the largest number of series (at least 1); `series` returns -1 past it and counts the refusal in `refused`.
+pub fn set_max_series(m: &mut Metrics, n: i32) {
+    m.max_series = n
+    if n < 1 { m.max_series = 1 }
+}
+
+fn kind_num(kind: MetricKind) -> i32 {
+    match kind {
+        Counter => { return 0 }
+        Gauge => { return 1 }
+        Histogram => { return 2 }
+    }
+}
+
+fn name_byte(b: u8, first: bool, colon: bool) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' { return true }
+    if b == ':' { return colon }
+    if b >= '0' && b <= '9' { return !first }
+    return false
+}
+
+/// Whether `name` is a valid Prometheus metric name: `[a-zA-Z_:][a-zA-Z0-9_:]*`.
+pub fn valid_metric_name(name: &[u8]) -> bool {
+    if len(name) == 0 { return false }
+    for i in 0..len(name) {
+        if !name_byte(name[i], i == 0, true) { return false }
+    }
+    return true
+}
+
+/// Whether `name` is a valid Prometheus label name: `[a-zA-Z_][a-zA-Z0-9_]*`, not starting with `__` (reserved).
+pub fn valid_label_name(name: &[u8]) -> bool {
+    if len(name) == 0 { return false }
+    if len(name) >= 2 && name[0] == '_' && name[1] == '_' { return false }
+    for i in 0..len(name) {
+        if !name_byte(name[i], i == 0, false) { return false }
+    }
+    return true
+}
+
+fn name_taken(m: &Metrics, name: &[u8]) -> bool {
+    return std::map_index(&m.names, name) >= 0
+}
+
+fn suffixed(name: &[u8], suffix: &str) -> bytes {
+    var b = std::clone_bytes(name)
+    std::append_str(&mut b, suffix)
+    return b
+}
+
+fn register(m: &mut Metrics, name: &str, help: &str, kind: MetricKind, labels: &str, bounds: &[f64]) -> Result<i32, MetricError> {
+    let nb = std::bytes_from_str(name)
+    if !valid_metric_name(&nb) { return Result::Err(MetricError::BadName) }
+    if len(m.families) >= 10000 { return Result::Err(MetricError::TooMany) }
+    let hist = kind_num(kind) == 2
+    // Names a histogram writes, and names a histogram's lines could clash with.
+    if name_taken(m, &nb) { return Result::Err(MetricError::DuplicateName) }
+    if hist {
+        let b1 = suffixed(&nb, "_bucket")
+        let b2 = suffixed(&nb, "_sum")
+        let b3 = suffixed(&nb, "_count")
+        if name_taken(m, &b1) || name_taken(m, &b2) || name_taken(m, &b3) { return Result::Err(MetricError::DuplicateName) }
+    }
+    // Label names, comma separated.
+    var names: [bytes] = seq_new()
+    let lb = std::bytes_from_str(labels)
+    let n = len(lb)
+    var start = 0
+    var index = 0
+    while start <= n {
+        var end = start
+        while end < n && lb[end] != ',' {
+            end += 1
+        }
+        var a = start
+        var b = end
+        while a < b && is_space(lb[a]) {
+            a += 1
+        }
+        while b > a && is_space(lb[b - 1]) {
+            b -= 1
+        }
+        if b > a || end < n || index > 0 {
+            let one = lb[a:b]
+            if !valid_label_name(one) { return Result::Err(MetricError::BadLabelName(index)) }
+            if hist && eq_lit(one, "le") { return Result::Err(MetricError::BadLabelName(index)) }
+            for j in 0..len(names) {
+                if std::bytes_eq(&names[j], one) { return Result::Err(MetricError::DuplicateLabel(index)) }
+            }
+            push(names, std::clone_bytes(one))
+            index += 1
+        }
+        start = end + 1
+    }
+    // Bucket bounds: strictly increasing, no NaN; a final +Inf is implied.
+    var bs: [f64] = seq_new()
+    if hist {
+        for i in 0..len(bounds) {
+            let x = bounds[i]
+            if x != x { return Result::Err(MetricError::BadBuckets(i)) }
+            if i > 0 && !(x > bounds[i - 1]) { return Result::Err(MetricError::BadBuckets(i)) }
+            if x - x == 0.0 {
+                push(bs, x)
+            } else if x < 0.0 || i != len(bounds) - 1 {
+                return Result::Err(MetricError::BadBuckets(i))
+            }
+        }
+    }
+    let id = len(m.families)
+    var hb = std::bytes_from_str(help)
+    push(m.families, Family { name: std::clone_bytes(&nb), help: hb, kind: kind, labels: names, bounds: bs, series: seq_new() })
+    let x = std::map_put(&mut m.names, &nb, id)
+    if hist {
+        let b1 = suffixed(&nb, "_bucket")
+        let b2 = suffixed(&nb, "_sum")
+        let b3 = suffixed(&nb, "_count")
+        let y1 = std::map_put(&mut m.names, &b1, id)
+        let y2 = std::map_put(&mut m.names, &b2, id)
+        let y3 = std::map_put(&mut m.names, &b3, id)
+    }
+    return Result::Ok(id)
+}
+
+/// Register a counter family whose series are told apart by the labels named in `labels` (comma separated, such as `method,code`; empty for none). Returns the family id; make series with `series`.
+pub fn counter_family(m: &mut Metrics, name: &str, help: &str, labels: &str) -> Result<i32, MetricError> {
+    let none: [f64] = seq_new()
+    return register(m, name, help, MetricKind::Counter, labels, &none)
+}
+
+/// Register a gauge family with labels (see `counter_family`). Returns the family id.
+pub fn gauge_family(m: &mut Metrics, name: &str, help: &str, labels: &str) -> Result<i32, MetricError> {
+    let none: [f64] = seq_new()
+    return register(m, name, help, MetricKind::Gauge, labels, &none)
+}
+
+/// Register a histogram family with labels and bucket upper bounds, which must increase strictly; the `+Inf` bucket is always there and need not be given. Returns the family id.
+pub fn histogram_family(m: &mut Metrics, name: &str, help: &str, labels: &str, bounds: &[f64]) -> Result<i32, MetricError> {
+    return register(m, name, help, MetricKind::Histogram, labels, bounds)
+}
+
+fn single(m: &mut Metrics, fam: Result<i32, MetricError>) -> Result<i32, MetricError> {
+    let f = fam?
+    let none: [bytes] = seq_new()
+    let id = series_of(m, f, &none)
+    if id < 0 { return Result::Err(MetricError::TooMany) }
+    return Result::Ok(id)
+}
+
+/// Register a counter without labels and return the id of its one series.
+pub fn counter(m: &mut Metrics, name: &str, help: &str) -> Result<i32, MetricError> {
+    let f = counter_family(m, name, help, "")
+    return single(m, f)
+}
+
+/// Register a gauge without labels and return the id of its one series.
+pub fn gauge(m: &mut Metrics, name: &str, help: &str) -> Result<i32, MetricError> {
+    let f = gauge_family(m, name, help, "")
+    return single(m, f)
+}
+
+/// Register a histogram without labels and return the id of its one series (see `histogram_family` for `bounds`).
+pub fn histogram(m: &mut Metrics, name: &str, help: &str, bounds: &[f64]) -> Result<i32, MetricError> {
+    let f = histogram_family(m, name, help, "", bounds)
+    return single(m, f)
+}
+
+/// The id of family `family`'s series with these label values (one per label name, in order), made on first use; -1 for a bad family, a wrong number of values, or past `max_series`.
+pub fn series_of(m: &mut Metrics, family: i32, values: &[bytes]) -> i32 {
+    if family < 0 || family >= len(m.families) { return -1 }
+    var nlabels = 0
+    var nb = 0
+    {
+        let f = &m.families[family]
+        nlabels = len(f.labels)
+        nb = len(f.bounds)
+    }
+    if len(values) != nlabels { return -1 }
+    var key: bytes = seq_new()
+    std::append_i64_decimal(&mut key, family as i64)
+    for v in &values {
+        push(key, ',')
+        std::append_i64_decimal(&mut key, len(v) as i64)
+        push(key, ':')
+        std::append_bytes(&mut key, v)
+    }
+    let at = std::map_index(&m.index, &key)
+    if at >= 0 { return m.index.values[at] }
+    if len(m.series) >= m.max_series {
+        m.refused = m.refused + 1
+        return -1
+    }
+    let id = len(m.series)
+    var vals: [bytes] = seq_new()
+    for v in &values {
+        push(vals, std::clone_bytes(v))
+    }
+    var counts: [i64] = seq_new()
+    for i in 0..nb {
+        push(counts, 0)
+    }
+    push(m.series, Series { family: family, values: vals, value: 0.0, count: 0, sum: 0.0, buckets: counts })
+    let x = std::map_put(&mut m.index, &key, id)
+    {
+        let f = &mut m.families[family]
+        push(f.series, id)
+    }
+    return id
+}
+
+/// `series_of` for a family with one label.
+pub fn series(m: &mut Metrics, family: i32, value: &str) -> i32 {
+    var vs: [bytes] = seq_new()
+    push(vs, std::bytes_from_str(value))
+    return series_of(m, family, &vs)
+}
+
+/// `series_of` for a family with two labels.
+pub fn series2(m: &mut Metrics, family: i32, v1: &str, v2: &str) -> i32 {
+    var vs: [bytes] = seq_new()
+    push(vs, std::bytes_from_str(v1))
+    push(vs, std::bytes_from_str(v2))
+    return series_of(m, family, &vs)
+}
+
+/// `series_of` for a family with three labels.
+pub fn series3(m: &mut Metrics, family: i32, v1: &str, v2: &str, v3: &str) -> i32 {
+    var vs: [bytes] = seq_new()
+    push(vs, std::bytes_from_str(v1))
+    push(vs, std::bytes_from_str(v2))
+    push(vs, std::bytes_from_str(v3))
+    return series_of(m, family, &vs)
+}
+
+// The type code of series `id`'s family, or -1 for a bad id.
+fn series_kind(m: &Metrics, id: i32) -> i32 {
+    if id < 0 || id >= len(m.series) { return -1 }
+    let fam = m.series[id].family
+    return kind_num(m.families[fam].kind)
+}
+
+/// Add 1 to a counter or gauge.
+pub fn inc(m: &mut Metrics, id: i32) {
+    add(m, id, 1.0)
+}
+
+/// Add `v` to a counter (a negative or NaN `v` is ignored: a counter only goes up) or to a gauge.
+pub fn add(m: &mut Metrics, id: i32, v: f64) {
+    let k = series_kind(m, id)
+    if k == 0 {
+        if !(v >= 0.0) { return }
+    } else if k != 1 {
+        return
+    }
+    m.series[id].value = m.series[id].value + v
+}
+
+/// Subtract 1 from a gauge.
+pub fn dec(m: &mut Metrics, id: i32) {
+    if series_kind(m, id) != 1 { return }
+    m.series[id].value = m.series[id].value - 1.0
+}
+
+/// Set a gauge to `v`.
+pub fn set(m: &mut Metrics, id: i32, v: f64) {
+    if series_kind(m, id) != 1 { return }
+    m.series[id].value = v
+}
+
+/// Record one observation in a histogram: it counts in the first bucket whose bound is at least `v` (NaN only in `+Inf`), and adds to the sum.
+/// Finding the bucket is a binary search over the bounds.
+pub fn observe(m: &mut Metrics, id: i32, v: f64) {
+    if series_kind(m, id) != 2 { return }
+    let fam = m.series[id].family
+    var at = -1
+    if v == v {
+        let f = &m.families[fam]
+        var lo = 0
+        var hi = len(f.bounds)
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if v <= f.bounds[mid] {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        if lo < len(f.bounds) { at = lo }
+    }
+    let s = &mut m.series[id]
+    if at >= 0 { s.buckets[at] = s.buckets[at] + 1 }
+    s.count = s.count + 1
+    s.sum = s.sum + v
+}
+
+/// Record a duration given in milliseconds as seconds, the Prometheus base unit, in a histogram.
+pub fn observe_ms(m: &mut Metrics, id: i32, ms: i64) {
+    observe(m, id, (ms as f64) / 1000.0)
+}
+
+/// The value of a counter or gauge, or the sum of a histogram; 0.0 for a bad id.
+pub fn metric_value(m: &Metrics, id: i32) -> f64 {
+    let k = series_kind(m, id)
+    if k < 0 { return 0.0 }
+    if k == 2 { return m.series[id].sum }
+    return m.series[id].value
+}
+
+/// The number of observations of a histogram; 0 for other series and bad ids.
+pub fn metric_count(m: &Metrics, id: i32) -> i64 {
+    if series_kind(m, id) != 2 { return 0 }
+    return m.series[id].count
+}
+
+/// The cumulative count of histogram bucket `i` (observations at or below bound `i`); `i` equal to the number of bounds is the `+Inf` bucket. 0 for a bad id or index.
+pub fn bucket_count(m: &Metrics, id: i32, i: i32) -> i64 {
+    if series_kind(m, id) != 2 { return 0 }
+    let s = &m.series[id]
+    if i < 0 || i > len(s.buckets) { return 0 }
+    if i == len(s.buckets) { return s.count }
+    var total: i64 = 0
+    for j in 0..i + 1 {
+        total = total + s.buckets[j]
+    }
+    return total
+}
+
+/// The default histogram bounds of the Prometheus client libraries, in seconds: 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10.
+pub fn default_buckets() -> [f64] {
+    var b: [f64] = seq_new()
+    push(b, 0.005)
+    push(b, 0.01)
+    push(b, 0.025)
+    push(b, 0.05)
+    push(b, 0.1)
+    push(b, 0.25)
+    push(b, 0.5)
+    push(b, 1.0)
+    push(b, 2.5)
+    push(b, 5.0)
+    push(b, 10.0)
+    return b
+}
+
+/// `count` bounds `start`, `start + width`, ... (empty when `count < 1`; at most 10000).
+pub fn linear_buckets(start: f64, width: f64, count: i32) -> [f64] {
+    var b: [f64] = seq_new()
+    var n = count
+    if n > 10000 { n = 10000 }
+    for i in 0..n {
+        push(b, start + width * (i as f64))
+    }
+    return b
+}
+
+/// `count` bounds `start`, `start * factor`, `start * factor^2`, ... (empty when `count < 1`; at most 10000).
+pub fn exponential_buckets(start: f64, factor: f64, count: i32) -> [f64] {
+    var b: [f64] = seq_new()
+    var n = count
+    if n > 10000 { n = 10000 }
+    var x = start
+    for i in 0..n {
+        push(b, x)
+        x = x * factor
+    }
+    return b
+}
+
+/// Append a number as the Prometheus text format writes it: `NaN`, `+Inf`, `-Inf`, a whole number without a decimal point (`3`; `-0` as `0`), otherwise as `append_float`.
+pub fn append_prom_float(out: &mut bytes, x: f64) {
+    if x == x && x - x == 0.0 && std::trunc(x) == x && std::fabs(x) < 1000000000000000.0 {
+        std::append_i64_decimal(out, x as i64)
+        return
+    }
+    let start = len(out)
+    append_float(out, x)
+    let n = len(out)
+    if n - start >= 2 && out[n - 1] == '0' && out[n - 2] == '.' {
+        let a = pop(out)
+        let c = pop(out)
+    }
+}
+
+// HELP text: backslash and newline escaped; ill-formed UTF-8 as U+FFFD.
+// Label values: also the double quote.
+fn append_prom_text(out: &mut bytes, text: &[u8], quote: bool) {
+    let n = len(text)
+    var i = 0
+    while i < n {
+        let b = text[i]
+        if b >= 128 {
+            let k = utf8_step(text, i)
+            if k < 0 {
+                push_fffd(out)
+                i = i - k
+                continue
+            }
+            std::append_bytes(out, text[i:i + k])
+            i += k
+            continue
+        }
+        if b == '\\' {
+            push(out, '\\')
+            push(out, '\\')
+        } else if b == '\n' {
+            push(out, '\\')
+            push(out, 'n')
+        } else if b == '"' && quote {
+            push(out, '\\')
+            push(out, '"')
+        } else {
+            push(out, b)
+        }
+        i += 1
+    }
+}
+
+// `{a="x",b="y"` plus an `le` pair if given, then `}`; nothing when there
+// are no pairs at all.
+fn append_labels(out: &mut bytes, f: &Family, s: &Series, le: bool, bound: f64) {
+    let n = len(f.labels)
+    if n == 0 && !le { return }
+    push(out, '{')
+    for i in 0..n {
+        if i > 0 { push(out, ',') }
+        std::append_bytes(out, &f.labels[i])
+        push(out, '=')
+        push(out, '"')
+        append_prom_text(out, &s.values[i], true)
+        push(out, '"')
+    }
+    if le {
+        if n > 0 { push(out, ',') }
+        std::append_str(out, "le=\"")
+        append_prom_float(out, bound)
+        push(out, '"')
+    }
+    push(out, '}')
+}
+
+fn kind_word(kind: MetricKind) -> str {
+    match kind {
+        Counter => { return "counter" }
+        Gauge => { return "gauge" }
+        Histogram => { return "histogram" }
+    }
+}
+
+/// Append every metric in the Prometheus text exposition format (version 0.0.4), families in registration order and series in creation order.
+/// Each family has a `# HELP` line (when the help text is not empty;
+/// backslash and newline escaped) and a `# TYPE` line. A series line is
+/// `name{label="value",...} number`, with backslash, double quote and
+/// newline escaped in values. A histogram has cumulative `name_bucket`
+/// lines with an `le` label, the last being `le="+Inf"`, then `name_sum`
+/// and `name_count`. Numbers follow `append_prom_float`. No timestamps are
+/// written.
+pub fn format_prometheus(m: &Metrics, out: &mut bytes) {
+    for fi in 0..len(m.families) {
+        let f = &m.families[fi]
+        if len(f.help) > 0 {
+            std::append_str(out, "# HELP ")
+            std::append_bytes(out, &f.name)
+            push(out, ' ')
+            append_prom_text(out, &f.help, false)
+            push(out, '\n')
+        }
+        std::append_str(out, "# TYPE ")
+        std::append_bytes(out, &f.name)
+        push(out, ' ')
+        let word = kind_word(f.kind)
+        std::append_str(out, &word)
+        push(out, '\n')
+        let hist = kind_num(f.kind) == 2
+        for si in 0..len(f.series) {
+            let s = &m.series[f.series[si]]
+            if !hist {
+                std::append_bytes(out, &f.name)
+                append_labels(out, f, s, false, 0.0)
+                push(out, ' ')
+                append_prom_float(out, s.value)
+                push(out, '\n')
+                continue
+            }
+            var cum: i64 = 0
+            for bi in 0..len(f.bounds) {
+                cum = cum + s.buckets[bi]
+                std::append_bytes(out, &f.name)
+                std::append_str(out, "_bucket")
+                append_labels(out, f, s, true, f.bounds[bi])
+                push(out, ' ')
+                std::append_i64_decimal(out, cum)
+                push(out, '\n')
+            }
+            std::append_bytes(out, &f.name)
+            std::append_str(out, "_bucket")
+            append_labels(out, f, s, true, 1.0 / 0.0)
+            push(out, ' ')
+            std::append_i64_decimal(out, s.count)
+            push(out, '\n')
+            std::append_bytes(out, &f.name)
+            std::append_str(out, "_sum")
+            append_labels(out, f, s, false, 0.0)
+            push(out, ' ')
+            append_prom_float(out, s.sum)
+            push(out, '\n')
+            std::append_bytes(out, &f.name)
+            std::append_str(out, "_count")
+            append_labels(out, f, s, false, 0.0)
+            push(out, ' ')
+            std::append_i64_decimal(out, s.count)
+            push(out, '\n')
+        }
+    }
+}

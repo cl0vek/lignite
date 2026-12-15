@@ -1,0 +1,14 @@
+name:lignite
+version:0.1.0
+description:Structured logging and metrics: levels, typed fields, JSON Lines, logfmt and console formats with parsers, rotating file, ring and capture sinks, sampling and rate limits, redaction, and counters, gauges and histograms with Prometheus exposition.
+license:MIT OR Apache-2.0
+category:utilities
+category:systems-programming
+keyword:logging
+keyword:structured-logging
+keyword:json-lines
+keyword:logfmt
+keyword:metrics
+keyword:prometheus
+keyword:log-rotation
+keyword:observability

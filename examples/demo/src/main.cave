@@ -1,0 +1,109 @@
+// demo: a tour of lignite in one small program.
+//
+//     demo [LOGFILE]
+//
+// Human-readable logs go to standard error (coloured on a terminal), JSON
+// Lines go to LOGFILE (default lignite-demo.log in the current directory,
+// rotated at 4 KiB, keeping 2 old files), and the metrics are printed on
+// standard output in the Prometheus text format at the end.
+//
+// The level spec comes from the environment variable LOG_LEVEL, such as
+// `debug` or `info,worker=debug` (Linux: read from /proc/self/environ).
+use lignite::Level
+use lignite::Format
+use lignite::Logger
+use lignite::Metrics
+
+fn main() -> i32 {
+    var path: bytes = seq_new()
+    if args::count() > 1 {
+        let g = args::get(1, &mut path)
+    } else {
+        path = std::bytes_from_str("lignite-demo.log")
+    }
+
+    // A console sink on stderr plus a JSON file sink that only takes info and up.
+    var log = lignite::logger()
+    var file = lignite::sink_file_bytes(&path, Format::Json, 4096, 2)
+    lignite::sink_level(&mut file, Level::Info)
+    lignite::sink_buffer(&mut file, 1024)
+    let file_id = lignite::add_sink(&mut log, file)
+    // A flight recorder: the last 5 records of any level, dumped on error.
+    var ring = lignite::sink_ring(5, Format::Logfmt)
+    lignite::ring_dump_on(&mut ring, Level::Error, 2)
+    let ring_id = lignite::add_sink(&mut log, ring)
+
+    var spec: bytes = seq_new()
+    if lignite::env_get("LOG_LEVEL", &mut spec) {
+        match lignite::set_levels_bytes(&mut log, &spec) {
+            Ok(n) => { }
+            Err(e) => { lignite::warn(&mut log, "LOG_LEVEL is not a valid level spec; using info") }
+        }
+    }
+    lignite::with_str(&mut log, "app", "demo")
+    lignite::with_pid(&mut log)
+
+    var m = lignite::metrics_new()
+    var jobs = -1
+    var latency = -1
+    var queue = -1
+    match lignite::counter_family(&mut m, "demo_jobs_total", "Jobs processed, by outcome.", "outcome") {
+        Ok(id) => { jobs = id }
+        Err(e) => { return 1 }
+    }
+    let bounds = lignite::exponential_buckets(0.001, 4.0, 6)
+    match lignite::histogram(&mut m, "demo_job_seconds", "Time spent per job.", &bounds) {
+        Ok(id) => { latency = id }
+        Err(e) => { return 1 }
+    }
+    match lignite::gauge(&mut m, "demo_queue_depth", "Jobs waiting.") {
+        Ok(id) => { queue = id }
+        Err(e) => { return 1 }
+    }
+    let ok_jobs = lignite::series(&mut m, jobs, "ok")
+    let failed_jobs = lignite::series(&mut m, jobs, "failed")
+
+    lignite::info(&mut log, "starting")
+    let e = lignite::event(&mut log, Level::Info, "config")
+    lignite::int(&mut log, e, "workers", 3)
+    lignite::str(&mut log, e, "password", "hunter2")
+    lignite::emit(&mut log, e)
+
+    lignite::set(&mut m, queue, 12.0)
+    for i in 0..12 {
+        lignite::scope_named(&mut log, "worker")
+        lignite::with_int(&mut log, "job", i as i64)
+        let t = lignite::timer_start(&log)
+        let z = proc::sleep_ms((i % 4) as i32)
+        lignite::debug(&mut log, "working")
+        if i % 5 == 4 {
+            let f = lignite::event(&mut log, Level::Warn, "job failed, will retry")
+            lignite::err(&mut log, f, "error", &std::bytes_from_str("connection reset"))
+            lignite::emit(&mut log, f)
+            lignite::inc(&mut m, failed_jobs)
+        } else {
+            lignite::inc(&mut m, ok_jobs)
+        }
+        // At most two "job done" records a second (a burst of two), however many jobs run.
+        let s = lignite::event_limited(&mut log, Level::Info, "done", 2, 2, "job done")
+        lignite::elapsed(&mut log, s, "took", t)
+        lignite::emit(&mut log, s)
+        lignite::observe_ms(&mut m, latency, lignite::timer_ms(&log, t))
+        lignite::dec(&mut m, queue)
+        lignite::scope_end(&mut log)
+    }
+    let reported = lignite::report_suppressed(&mut log, Level::Info)
+    lignite::error(&mut log, "simulated error: the flight recorder dumps its last records")
+
+    let st = lignite::sink_stats(&log, file_id)
+    let done = lignite::event(&mut log, Level::Info, "finished")
+    lignite::int(&mut log, done, "file_records", st.records)
+    lignite::int(&mut log, done, "file_write_errors", st.write_errors)
+    lignite::emit(&mut log, done)
+    lignite::close(&mut log)
+
+    var out: bytes = seq_new()
+    lignite::format_prometheus(&m, &mut out)
+    if !fs::write_all(1, &out) { return 1 }
+    return 0
+}

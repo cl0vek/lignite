@@ -1,0 +1,142 @@
+// tail-json: turn JSON Lines logs into readable text.
+//
+//     tail-json [--level LEVEL] [--logfmt] [FILE...]
+//
+// Reads each FILE (or standard input when there is none), parses every line
+// with lignite::parse_json and writes it in the console format, coloured
+// when standard output is a terminal and NO_COLOR is not set, or as logfmt
+// with --logfmt. Records below LEVEL are skipped. A line that is not a JSON
+// object is copied as it is (invalid UTF-8 shown as U+FFFD) and counted.
+// Exit status: 0, 1 if a file could not be read, 2 for a usage error.
+use lignite::Level
+use lignite::Format
+
+struct Options {
+    min_rank: i32,
+    logfmt: bool,
+    color: bool,
+    bad_lines: i64,
+    shown: i64,
+}
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: tail-json [--level LEVEL] [--logfmt] [FILE...]\n")
+    return 2
+}
+
+// Format every complete line of `data` into `out`.
+fn convert(data: &bytes, o: &mut Options, out: &mut bytes) {
+    let n = len(data)
+    var start = 0
+    var i = 0
+    while i <= n {
+        if i == n || data[i] == '\n' {
+            var end = i
+            if end > start && data[end - 1] == '\r' { end -= 1 }
+            if end > start {
+                let line = data[start:end]
+                match lignite::parse_json(line) {
+                    Ok(r) => {
+                        if lignite::level_rank(r.level) >= o.min_rank {
+                            if o.logfmt {
+                                lignite::format_logfmt(&r, out)
+                            } else {
+                                lignite::format_console(&r, o.color, out)
+                            }
+                            push(out, '\n')
+                            o.shown = o.shown + 1
+                        }
+                    }
+                    Err(e) => {
+                        match e {
+                            Empty => { }
+                            Syntax(at) => {
+                                lignite::append_utf8_lossy(out, line)
+                                push(out, '\n')
+                                o.bad_lines = o.bad_lines + 1
+                            }
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+fn main() -> i32 {
+    var o = Options { min_rank: 0, logfmt: false, color: false, bad_lines: 0, shown: 0 }
+    var files: [bytes] = seq_new()
+    var i = 1
+    while i < args::count() {
+        var a: bytes = seq_new()
+        let g = args::get(i, &mut a)
+        if std::bytes_eq_str(&a, "--level") {
+            if i + 1 >= args::count() { return usage() }
+            var v: bytes = seq_new()
+            let g2 = args::get(i + 1, &mut v)
+            match lignite::parse_level(&v) {
+                Some(l) => { o.min_rank = lignite::level_rank(l) }
+                None => { return usage() }
+            }
+            i += 2
+            continue
+        }
+        if std::bytes_eq_str(&a, "--logfmt") {
+            o.logfmt = true
+        } else if len(a) > 1 && a[0] == '-' {
+            return usage()
+        } else {
+            push(files, a)
+        }
+        i += 1
+    }
+    match fs::read_all("/proc/self/environ") {
+        Ok(env) => { o.color = lignite::color_allowed(&env, fs::is_terminal(1) == 1) }
+        Err(e) => { o.color = fs::is_terminal(1) == 1 }
+    }
+
+    var status = 0
+    var out: bytes = seq_new()
+    if len(files) == 0 {
+        var data: bytes = seq_new()
+        match fs::read_stdin(&mut data) {
+            Ok(n) => { convert(&data, &mut o, &mut out) }
+            Err(e) => {
+                let w = fs::write_str(2, "tail-json: cannot read standard input\n")
+                status = 1
+            }
+        }
+    }
+    for k in 0..len(files) {
+        let path = &files[k]
+        match fs::read_all_bytes(path) {
+            Ok(data) => { convert(&data, &mut o, &mut out) }
+            Err(e) => {
+                var msg: bytes = seq_new()
+                std::append_str(&mut msg, "tail-json: cannot read ")
+                lignite::append_utf8_lossy(&mut msg, path)
+                push(msg, '\n')
+                let w = fs::write_all(2, &msg)
+                status = 1
+            }
+        }
+        // Write as we go so that big inputs do not pile up.
+        if len(out) > 0 {
+            if !fs::write_all(1, &out) { return 1 }
+            out = seq_new()
+        }
+    }
+    if len(out) > 0 {
+        if !fs::write_all(1, &out) { return 1 }
+    }
+    if o.bad_lines > 0 {
+        var msg: bytes = seq_new()
+        std::append_str(&mut msg, "tail-json: ")
+        std::append_i64_decimal(&mut msg, o.bad_lines)
+        std::append_str(&mut msg, " line(s) were not JSON objects\n")
+        let w = fs::write_all(2, &msg)
+    }
+    return status
+}

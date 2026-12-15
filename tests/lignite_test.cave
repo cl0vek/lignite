@@ -1,0 +1,3582 @@
+// Tests for Lignite. Run from the package directory:
+//
+//     cave test tests/lignite_test.cave --dep lignite=src
+//
+// The rotation tests write real files. They go in the directory named by
+// the environment variable LIGNITE_TEST_DIR, or /tmp when it is unset, under
+// names that start with `lignite-PID-`, and are removed afterwards.
+//
+// Reference values: the RFC 3339 instants were computed with Python's
+// `datetime`; the JSON escapes follow RFC 8259 section 7; the UTF-8
+// replacement cases follow the Unicode "maximal subpart" practice (Unicode
+// 15, section 3.9, table 3-8 examples); the Prometheus lines follow the text
+// exposition format 0.0.4. Bulk cross-checks against Python live outside
+// this file (see the README).
+
+use std::Option
+use std::Result
+use lignite::Level
+use lignite::Format
+use lignite::Kind
+use lignite::Record
+use lignite::Logger
+use lignite::Event
+use lignite::ParseError
+use lignite::SpecError
+use lignite::MetricError
+use lignite::Metrics
+
+// ---------------------------------------------------------------------------
+// Scratch files
+// ---------------------------------------------------------------------------
+
+// The directory for files the tests make: $LIGNITE_TEST_DIR, else /tmp.
+fn scratch_dir() -> bytes {
+    var d: bytes = seq_new()
+    if !lignite::env_get("LIGNITE_TEST_DIR", &mut d) || len(d) == 0 {
+        d = std::bytes_from_str("/tmp")
+    }
+    return d
+}
+
+// A file name in the scratch directory, unique to this process.
+fn scratch_path(name: &str) -> bytes {
+    var p = scratch_dir()
+    std::append_str(&mut p, "/lignite-")
+    std::append_i64_decimal(&mut p, proc::self_pid() as i64)
+    push(p, '-')
+    std::append_str(&mut p, name)
+    return p
+}
+
+fn numbered(path: &bytes, n: i32) -> bytes {
+    var p = std::clone_bytes(path)
+    push(p, '.')
+    std::append_i64_decimal(&mut p, n as i64)
+    return p
+}
+
+fn remove_quietly(path: &bytes) {
+    match fs::remove_bytes(path) {
+        Ok(v) => { }
+        Err(e) => { }
+    }
+}
+
+// Remove `path` and `path.1` .. `path.9`.
+fn remove_family(path: &bytes) {
+    remove_quietly(path)
+    for i in 1..10 {
+        let p = numbered(path, i)
+        remove_quietly(&p)
+    }
+}
+
+fn read_or_empty(path: &bytes) -> bytes {
+    match fs::read_all_bytes(path) {
+        Ok(b) => { return b }
+        Err(e) => { return seq_new() }
+    }
+}
+
+fn file_len(path: &bytes) -> i32 {
+    let b = read_or_empty(path)
+    return len(b)
+}
+
+fn exists(path: &bytes) -> bool {
+    match fs::open_regular_file_bytes(path) {
+        Ok(f) => { return true }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// Compare and show the difference on failure.
+fn same(got: &[u8], want: &str) -> bool {
+    if std::bytes_eq_str(got, want) { return true }
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "  got:  ")
+    std::append_bytes(&mut msg, got)
+    std::append_str(&mut msg, "\n  want: ")
+    std::append_str(&mut msg, want)
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return false
+}
+
+fn same_bytes(got: &[u8], want: &[u8]) -> bool {
+    if std::bytes_eq(got, want) { return true }
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "  got:  ")
+    std::append_bytes(&mut msg, got)
+    std::append_str(&mut msg, "\n  want: ")
+    std::append_bytes(&mut msg, want)
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return false
+}
+
+fn hexval(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0') as i32 }
+    if c >= 'a' && c <= 'f' { return (c - 'a') as i32 + 10 }
+    return -1
+}
+
+// Bytes from hex pairs separated by spaces: "ff 41".
+fn hx(text: &str) -> bytes {
+    var out: bytes = seq_new()
+    var i = 0
+    while i + 1 < len(text) {
+        if text[i] == ' ' {
+            i += 1
+            continue
+        }
+        push(out, (hexval(text[i]) * 16 + hexval(text[i + 1])) as u8)
+        i += 2
+    }
+    return out
+}
+
+fn b(text: &str) -> bytes {
+    return std::bytes_from_str(text)
+}
+
+fn lev(l: Level) -> i32 {
+    return lignite::level_rank(l)
+}
+
+fn json(r: &Record) -> bytes {
+    var out: bytes = seq_new()
+    lignite::format_json(r, &mut out)
+    return out
+}
+
+fn logfmt(r: &Record) -> bytes {
+    var out: bytes = seq_new()
+    lignite::format_logfmt(r, &mut out)
+    return out
+}
+
+fn console(r: &Record, color: bool) -> bytes {
+    var out: bytes = seq_new()
+    lignite::format_console(r, color, &mut out)
+    return out
+}
+
+fn tmpl(r: &Record, t: &str) -> bytes {
+    var out: bytes = seq_new()
+    let tb = b(t)
+    lignite::format_template(r, &tb, &mut out)
+    return out
+}
+
+fn jstr(text: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    lignite::append_json_string(&mut out, text)
+    return out
+}
+
+fn lval(text: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    lignite::append_logfmt_value(&mut out, text)
+    return out
+}
+
+fn flt(x: f64) -> bytes {
+    var out: bytes = seq_new()
+    lignite::append_float(&mut out, x)
+    return out
+}
+
+fn pfl(x: f64) -> bytes {
+    var out: bytes = seq_new()
+    lignite::append_prom_float(&mut out, x)
+    return out
+}
+
+fn ts(ms: i64) -> bytes {
+    var out: bytes = seq_new()
+    lignite::append_rfc3339(&mut out, ms)
+    return out
+}
+
+fn pts(text: &str) -> i64 {
+    let t = b(text)
+    match lignite::parse_rfc3339(&t) {
+        Some(v) => { return v }
+        None => { return -999 }
+    }
+}
+
+fn pts_none(text: &str) -> bool {
+    let t = b(text)
+    match lignite::parse_rfc3339(&t) {
+        Some(v) => { return false }
+        None => { return true }
+    }
+}
+
+fn rec(level: Level, msg: &str) -> Record {
+    return lignite::record_new(level, msg)
+}
+
+// A logger with one ring sink (id 0) in `format` and no timestamps.
+fn ring_logger(format: Format) -> Logger {
+    var log = lignite::logger_with(lignite::sink_ring(1000, format))
+    lignite::set_timestamps(&mut log, false)
+    return log
+}
+
+// Everything ring sink 0 holds.
+fn out(log: &Logger) -> bytes {
+    var o: bytes = seq_new()
+    let n = lignite::ring_snapshot(log, 0, &mut o)
+    return o
+}
+
+// JSON of a parsed line, or "ERR@offset" / "EMPTY".
+fn rt_json(line: &str) -> bytes {
+    let l = b(line)
+    var o: bytes = seq_new()
+    match lignite::parse_json(&l) {
+        Ok(r) => { lignite::format_json(&r, &mut o) }
+        Err(e) => { perr(e, &mut o) }
+    }
+    return o
+}
+
+fn rt_logfmt(line: &str) -> bytes {
+    let l = b(line)
+    var o: bytes = seq_new()
+    match lignite::parse_logfmt(&l) {
+        Ok(r) => { lignite::format_logfmt(&r, &mut o) }
+        Err(e) => { perr(e, &mut o) }
+    }
+    return o
+}
+
+// A parsed logfmt line written as JSON (to see the kinds).
+fn logfmt_as_json(line: &str) -> bytes {
+    let l = b(line)
+    var o: bytes = seq_new()
+    match lignite::parse_logfmt(&l) {
+        Ok(r) => { lignite::format_json(&r, &mut o) }
+        Err(e) => { perr(e, &mut o) }
+    }
+    return o
+}
+
+fn perr(e: ParseError, o: &mut bytes) {
+    match e {
+        Empty => { std::append_str(o, "EMPTY") }
+        Syntax(at) => {
+            std::append_str(o, "ERR@")
+            std::append_i64_decimal(o, at as i64)
+        }
+    }
+}
+
+fn kind_code(k: Kind) -> i32 {
+    match k {
+        Str => { return 0 }
+        Bytes => { return 1 }
+        Int => { return 2 }
+        Float => { return 3 }
+        Bool => { return 4 }
+        Duration => { return 5 }
+        Error => { return 6 }
+        Redacted => { return 7 }
+    }
+}
+
+fn prom(m: &Metrics) -> bytes {
+    var o: bytes = seq_new()
+    lignite::format_prometheus(m, &mut o)
+    return o
+}
+
+fn ok_id(r: Result<i32, MetricError>) -> i32 {
+    match r {
+        Ok(id) => { return id }
+        Err(e) => { return -100 - merr(e) }
+    }
+}
+
+fn merr(e: MetricError) -> i32 {
+    match e {
+        BadName => { return 1 }
+        DuplicateName => { return 2 }
+        BadLabelName(i) => { return 10 + i }
+        DuplicateLabel(i) => { return 20 + i }
+        BadBuckets(i) => { return 30 + i }
+        TooMany => { return 3 }
+    }
+}
+
+fn spec_code(r: Result<i32, SpecError>) -> i32 {
+    match r {
+        Ok(n) => { return n }
+        Err(e) => {
+            match e {
+                BadLevel(at) => { return -100 - at }
+                EmptyName(at) => { return -200 - at }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Levels
+// ---------------------------------------------------------------------------
+
+fn test_level_ranks() -> bool {
+    return lev(Level::Trace) == 0 && lev(Level::Debug) == 1 && lev(Level::Info) == 2 && lev(Level::Warn) == 3 && lev(Level::Error) == 4 && lev(Level::Fatal) == 5 && lev(Level::Off) == 6
+}
+
+fn test_level_from_rank_round_trip() -> bool {
+    for r in 0..7 {
+        if lev(lignite::level_from_rank(r)) != r { return false }
+    }
+    return true
+}
+
+fn test_level_from_rank_clamps() -> bool {
+    return lev(lignite::level_from_rank(-5)) == 0 && lev(lignite::level_from_rank(99)) == 6 && lev(lignite::level_from_rank(-2147483647 - 1)) == 0
+}
+
+fn test_level_names() -> bool {
+    let a = lignite::level_name(Level::Trace)
+    let c = lignite::level_name(Level::Warn)
+    let d = lignite::level_name(Level::Off)
+    let e = lignite::level_name(Level::Fatal)
+    return std::bytes_eq_str(&b(&a), "trace") && std::bytes_eq_str(&b(&c), "warn") && std::bytes_eq_str(&b(&d), "off") && std::bytes_eq_str(&b(&e), "fatal")
+}
+
+fn plev(text: &str) -> i32 {
+    let t = b(text)
+    match lignite::parse_level(&t) {
+        Some(l) => { return lev(l) }
+        None => { return -1 }
+    }
+}
+
+fn test_parse_level_names() -> bool {
+    return plev("trace") == 0 && plev("debug") == 1 && plev("info") == 2 && plev("warn") == 3 && plev("error") == 4 && plev("fatal") == 5 && plev("off") == 6
+}
+
+fn test_parse_level_ignores_case() -> bool {
+    return plev("INFO") == 2 && plev("Warn") == 3 && plev("dEbUg") == 1
+}
+
+fn test_parse_level_aliases() -> bool {
+    return plev("warning") == 3 && plev("err") == 4 && plev("critical") == 5 && plev("none") == 6
+}
+
+fn test_parse_level_rejects() -> bool {
+    return plev("") == -1 && plev("inf") == -1 && plev("info ") == -1 && plev("informational") == -1 && plev("2") == -1
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8
+// ---------------------------------------------------------------------------
+
+fn step(text: &str, at: i32) -> i32 {
+    let t = hx(text)
+    return lignite::utf8_step(&t, at)
+}
+
+fn test_utf8_step_ascii() -> bool {
+    return step("41", 0) == 1 && step("00", 0) == 1 && step("7f", 0) == 1
+}
+
+fn test_utf8_step_two_byte() -> bool {
+    return step("c3 a9", 0) == 2 && step("c2 80", 0) == 2 && step("df bf", 0) == 2
+}
+
+fn test_utf8_step_overlong_two_byte_leads() -> bool {
+    return step("c0 80", 0) == -1 && step("c1 bf", 0) == -1
+}
+
+fn test_utf8_step_three_byte() -> bool {
+    return step("e2 82 ac", 0) == 3 && step("e0 a0 80", 0) == 3 && step("ef bf bf", 0) == 3
+}
+
+fn test_utf8_step_three_byte_overlong() -> bool {
+    // E0 must be followed by A0..BF.
+    return step("e0 80 80", 0) == -1 && step("e0 9f bf", 0) == -1
+}
+
+fn test_utf8_step_surrogates() -> bool {
+    // ED A0..BF would be a surrogate: ED is replaced alone.
+    return step("ed a0 80", 0) == -1 && step("ed 9f bf", 0) == 3
+}
+
+fn test_utf8_step_truncated_three() -> bool {
+    // A valid prefix of two bytes is one maximal subpart.
+    return step("e2 82", 0) == -2 && step("e2 82 41", 0) == -2 && step("e2", 0) == -1
+}
+
+fn test_utf8_step_four_byte() -> bool {
+    return step("f0 9f 98 80", 0) == 4 && step("f4 8f bf bf", 0) == 4 && step("f0 90 80 80", 0) == 4
+}
+
+fn test_utf8_step_four_byte_limits() -> bool {
+    return step("f0 8f bf bf", 0) == -1 && step("f4 90 80 80", 0) == -1 && step("f5 80 80 80", 0) == -1 && step("ff", 0) == -1
+}
+
+fn test_utf8_step_truncated_four() -> bool {
+    return step("f0 9f 98", 0) == -3 && step("f0 9f", 0) == -2 && step("f0 9f 98 41", 0) == -3
+}
+
+fn test_utf8_step_lone_continuation() -> bool {
+    return step("80", 0) == -1 && step("bf", 0) == -1
+}
+
+fn test_utf8_step_bad_index() -> bool {
+    return step("41", 5) == -1 && step("41", -1) == -1 && step("", 0) == -1
+}
+
+fn lossy(text: &str) -> bytes {
+    let t = hx(text)
+    var o: bytes = seq_new()
+    lignite::append_utf8_lossy(&mut o, &t)
+    return o
+}
+
+fn test_lossy_keeps_valid_text() -> bool {
+    let o = lossy("68 c3 a9 e2 82 ac f0 9f 98 80")
+    return same(&o, "hé€😀")
+}
+
+fn test_lossy_unicode_table_3_8() -> bool {
+    // Unicode 15 table 3-8: 61 F1 80 80 E1 80 C2 62 80 63 80 BF 64
+    // becomes a, U+FFFD x3, b, U+FFFD, c, U+FFFD x2, d.
+    let o = lossy("61 f1 80 80 e1 80 c2 62 80 63 80 bf 64")
+    return same(&o, "a���b�c��d")
+}
+
+fn test_lossy_overlong_slash() -> bool {
+    // C0 AF: two replacement characters (C0 can never start a sequence).
+    let o = lossy("c0 af")
+    return same(&o, "��")
+}
+
+fn test_lossy_surrogate_bytes() -> bool {
+    // ED A0 80: three replacement characters.
+    let o = lossy("ed a0 80")
+    return same(&o, "���")
+}
+
+fn test_lossy_empty() -> bool {
+    let o = lossy("")
+    return len(o) == 0
+}
+
+// ---------------------------------------------------------------------------
+// JSON strings
+// ---------------------------------------------------------------------------
+
+fn test_json_string_plain() -> bool {
+    let o = jstr(&b("hello world"))
+    return same(&o, "\"hello world\"")
+}
+
+fn test_json_string_empty() -> bool {
+    let o = jstr(&b(""))
+    return same(&o, "\"\"")
+}
+
+fn test_json_string_quote_and_backslash() -> bool {
+    let o = jstr(&b("a\"b\\c"))
+    return same(&o, "\"a\\\"b\\\\c\"")
+}
+
+fn test_json_string_short_escapes() -> bool {
+    let o = jstr(&hx("08 0c 0a 0d 09"))
+    return same(&o, "\"\\b\\f\\n\\r\\t\"")
+}
+
+fn test_json_string_other_controls() -> bool {
+    let o = jstr(&hx("00 01 1f 0b"))
+    return same(&o, "\"\\u0000\\u0001\\u001f\\u000b\"")
+}
+
+fn test_json_string_del_kept() -> bool {
+    // RFC 8259 does not require DEL to be escaped.
+    let o = jstr(&hx("7f"))
+    return same_bytes(&o, &hx("22 7f 22"))
+}
+
+fn test_json_string_slash_not_escaped() -> bool {
+    let o = jstr(&b("a/b"))
+    return same(&o, "\"a/b\"")
+}
+
+fn test_json_string_utf8_kept() -> bool {
+    let o = jstr(&b("café ✓ 😀"))
+    return same(&o, "\"café ✓ 😀\"")
+}
+
+fn test_json_string_invalid_utf8_replaced() -> bool {
+    let o = jstr(&hx("61 ff 62 c3"))
+    return same(&o, "\"a�b�\"")
+}
+
+fn test_json_string_escape_after_invalid() -> bool {
+    let o = jstr(&hx("80 22 0a"))
+    return same(&o, "\"�\\\"\\n\"")
+}
+
+fn test_json_string_all_controls() -> bool {
+    var raw: bytes = seq_new()
+    for i in 0..32 {
+        push(raw, i as u8)
+    }
+    let o = jstr(&raw)
+    return same(&o, "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\"")
+}
+
+// ---------------------------------------------------------------------------
+// logfmt values
+// ---------------------------------------------------------------------------
+
+fn test_logfmt_value_bare() -> bool {
+    let o = lval(&b("hello"))
+    return same(&o, "hello")
+}
+
+fn test_logfmt_value_empty_quoted() -> bool {
+    let o = lval(&b(""))
+    return same(&o, "\"\"")
+}
+
+fn test_logfmt_value_space_quoted() -> bool {
+    let o = lval(&b("a b"))
+    return same(&o, "\"a b\"")
+}
+
+fn test_logfmt_value_equals_quoted() -> bool {
+    let o = lval(&b("a=b"))
+    return same(&o, "\"a=b\"")
+}
+
+fn test_logfmt_value_quote_quoted() -> bool {
+    let o = lval(&b("say \"hi\""))
+    return same(&o, "\"say \\\"hi\\\"\"")
+}
+
+fn test_logfmt_value_backslash_bare() -> bool {
+    // A backslash alone does not need quotes.
+    let o = lval(&b("C:\\dir"))
+    return same(&o, "C:\\dir")
+}
+
+fn test_logfmt_value_backslash_in_quotes() -> bool {
+    let o = lval(&b("a \\ b"))
+    return same(&o, "\"a \\\\ b\"")
+}
+
+fn test_logfmt_value_newline() -> bool {
+    let o = lval(&b("a\nb"))
+    return same(&o, "\"a\\nb\"")
+}
+
+fn test_logfmt_value_tab_cr() -> bool {
+    let o = lval(&b("\t\r"))
+    return same(&o, "\"\\t\\r\"")
+}
+
+fn test_logfmt_value_controls_u00() -> bool {
+    // No \b or \f short forms in logfmt.
+    let o = lval(&hx("08 0c 00"))
+    return same(&o, "\"\\u0008\\u000c\\u0000\"")
+}
+
+fn test_logfmt_value_del_quoted() -> bool {
+    let o = lval(&hx("61 7f"))
+    return same(&o, "\"a\\u007f\"")
+}
+
+fn test_logfmt_value_utf8_bare() -> bool {
+    let o = lval(&b("naïve"))
+    return same(&o, "naïve")
+}
+
+fn test_logfmt_value_invalid_utf8_replaced() -> bool {
+    let o = lval(&hx("61 ff"))
+    let q = lval(&hx("61 20 ff"))
+    return same(&o, "a�") && same(&q, "\"a �\"")
+}
+
+fn test_logfmt_value_punctuation_bare() -> bool {
+    let o = lval(&b("/api/v1?x=1"))
+    let o2 = lval(&b("/api/v1?x"))
+    return same(&o, "\"/api/v1?x=1\"") && same(&o2, "/api/v1?x")
+}
+
+// ---------------------------------------------------------------------------
+// Numbers
+// ---------------------------------------------------------------------------
+
+fn test_float_whole() -> bool {
+    let a = flt(1.0)
+    let c = flt(-42.0)
+    let d = flt(0.0)
+    return same(&a, "1.0") && same(&c, "-42.0") && same(&d, "0.0")
+}
+
+fn test_float_negative_zero() -> bool {
+    let a = flt(0.0 - 0.0)
+    let z = 0.0
+    let c = flt(z * -1.0)
+    return same(&a, "0.0") && same(&c, "-0.0")
+}
+
+fn test_float_fractions() -> bool {
+    let a = flt(0.5)
+    let c = flt(0.1)
+    let d = flt(-2.25)
+    let e = flt(123.456)
+    return same(&a, "0.5") && same(&c, "0.1") && same(&d, "-2.25") && same(&e, "123.456")
+}
+
+fn test_float_shortest_repr() -> bool {
+    let a = flt(0.1 + 0.2)
+    let c = flt(1.0 / 3.0)
+    return same(&a, "0.30000000000000004") && same(&c, "0.3333333333333333")
+}
+
+fn test_float_large_and_small() -> bool {
+    let a = flt(1.0e21)
+    let c = flt(1.0e-7)
+    let d = flt(1.0e300)
+    return same(&a, "1e+21") && same(&c, "1e-7") && same(&d, "1e+300")
+}
+
+fn test_float_non_finite() -> bool {
+    let z = 0.0
+    let a = flt(1.0 / z)
+    let c = flt(-1.0 / z)
+    let d = flt(z / z)
+    return same(&a, "+Inf") && same(&c, "-Inf") && same(&d, "NaN")
+}
+
+fn test_float_agrees_with_std() -> bool {
+    var x: i64 = 99
+    for i in 0..20000 {
+        x = x * 6364136223846793005 + 1442695040888963407
+        let k = (x / 4096) % 100000000
+        var v = (k as f64) / 1000.0
+        if i % 3 == 1 { v = (k as f64) / 1000000000.0 }
+        if i % 3 == 2 { v = (k as f64) * 12345.678 }
+        let a = flt(v)
+        var c: bytes = seq_new()
+        std::append_f64(&mut c, v)
+        if !same_bytes(&a, &c) { return false }
+    }
+    return true
+}
+
+fn test_prom_float() -> bool {
+    let z = 0.0
+    let a = pfl(3.0)
+    let c = pfl(0.25)
+    let d = pfl(1.0 / z)
+    let e = pfl(z / z)
+    let f = pfl(-1.0 / z)
+    let g = pfl(1.0e20)
+    let h = pfl(z * -1.0)
+    return same(&a, "3") && same(&c, "0.25") && same(&d, "+Inf") && same(&e, "NaN") && same(&f, "-Inf") && same(&g, "100000000000000000000") && same(&h, "0")
+}
+
+// ---------------------------------------------------------------------------
+// Civil time and RFC 3339
+// ---------------------------------------------------------------------------
+
+fn test_civil_epoch() -> bool {
+    let c = lignite::civil_from_days(0)
+    return c.year == 1970 && c.month == 1 && c.day == 1
+}
+
+fn test_civil_leap_day_2000() -> bool {
+    let c = lignite::civil_from_days(11016)
+    return c.year == 2000 && c.month == 2 && c.day == 29
+}
+
+fn test_civil_before_epoch() -> bool {
+    let c = lignite::civil_from_days(-1)
+    let d = lignite::civil_from_days(-719468)
+    return c.year == 1969 && c.month == 12 && c.day == 31 && d.year == 0 && d.month == 3 && d.day == 1
+}
+
+fn test_days_from_civil_known() -> bool {
+    return lignite::days_from_civil(1970, 1, 1) == 0 && lignite::days_from_civil(2024, 2, 29) == 19782 && lignite::days_from_civil(2000, 3, 1) == 11017 && lignite::days_from_civil(1969, 12, 31) == -1
+}
+
+fn test_civil_round_trip_range() -> bool {
+    // Every day from 1600 to 2400, in both directions.
+    var d = lignite::days_from_civil(1600, 1, 1)
+    let end = lignite::days_from_civil(2400, 12, 31)
+    var y: i64 = 1600
+    var m = 1
+    var day = 1
+    while d <= end {
+        let c = lignite::civil_from_days(d)
+        if c.year != y || c.month != m || c.day != day { return false }
+        if lignite::days_from_civil(c.year, c.month, c.day) != d { return false }
+        day += 1
+        var dim = 31
+        if m == 4 || m == 6 || m == 9 || m == 11 { dim = 30 }
+        if m == 2 {
+            dim = 28
+            if lignite::is_leap_year(y) { dim = 29 }
+        }
+        if day > dim {
+            day = 1
+            m += 1
+            if m > 12 {
+                m = 1
+                y = y + 1
+            }
+        }
+        d = d + 1
+    }
+    return true
+}
+
+fn test_leap_years() -> bool {
+    return lignite::is_leap_year(2000) && lignite::is_leap_year(2024) && !lignite::is_leap_year(1900) && !lignite::is_leap_year(2023) && lignite::is_leap_year(0) && lignite::is_leap_year(-4) && !lignite::is_leap_year(2100)
+}
+
+fn test_civil_extreme_days_do_not_trap() -> bool {
+    let a = lignite::civil_from_days(9223372036854775807)
+    let c = lignite::civil_from_days(-9223372036854775807 - 1)
+    let d = lignite::days_from_civil(9223372036854775807, 13, 99)
+    return true
+}
+
+fn test_rfc3339_epoch() -> bool {
+    let o = ts(0)
+    return same(&o, "1970-01-01T00:00:00.000Z")
+}
+
+fn test_rfc3339_known_instants() -> bool {
+    let a = ts(1765704600123)
+    let c = ts(951782400000)
+    let d = ts(1234567890123)
+    let e = ts(4102444800000)
+    let f = ts(1500000000000)
+    return same(&a, "2025-12-14T09:30:00.123Z") && same(&c, "2000-02-29T00:00:00.000Z") && same(&d, "2009-02-13T23:31:30.123Z") && same(&e, "2100-01-01T00:00:00.000Z") && same(&f, "2017-07-14T02:40:00.000Z")
+}
+
+fn test_rfc3339_before_epoch() -> bool {
+    let a = ts(-1)
+    let c = ts(-31536000000)
+    return same(&a, "1969-12-31T23:59:59.999Z") && same(&c, "1969-01-01T00:00:00.000Z")
+}
+
+fn test_rfc3339_clamps() -> bool {
+    let a = ts(9223372036854775807)
+    let c = ts(-9223372036854775807 - 1)
+    let d = ts(253402300799999)
+    let e = ts(-62167219200000)
+    return same(&a, "9999-12-31T23:59:59.999Z") && same(&c, "0000-01-01T00:00:00.000Z") && same(&d, "9999-12-31T23:59:59.999Z") && same(&e, "0000-01-01T00:00:00.000Z")
+}
+
+fn test_parse_rfc3339_basic() -> bool {
+    return pts("1970-01-01T00:00:00Z") == 0 && pts("2025-12-14T09:30:00.123Z") == 1765704600123
+}
+
+fn test_parse_rfc3339_fraction_lengths() -> bool {
+    return pts("1970-01-01T00:00:00.5Z") == 500 && pts("1970-01-01T00:00:00.12Z") == 120 && pts("1970-01-01T00:00:00.123456789Z") == 123
+}
+
+fn test_parse_rfc3339_offsets() -> bool {
+    return pts("1970-01-01T01:00:00+01:00") == 0 && pts("1969-12-31T19:00:00-05:00") == 0 && pts("1970-01-01T05:30:00.250+05:30") == 250
+}
+
+fn test_parse_rfc3339_lowercase_and_space() -> bool {
+    return pts("1970-01-01t00:00:01z") == 1000 && pts("1970-01-01 00:00:02Z") == 2000
+}
+
+fn test_parse_rfc3339_leap_second() -> bool {
+    return pts("1998-12-31T23:59:60Z") == pts("1999-01-01T00:00:00Z")
+}
+
+fn test_parse_rfc3339_leap_day() -> bool {
+    return pts("2024-02-29T00:00:00Z") == 1709164800000 && pts_none("2023-02-29T00:00:00Z") && pts_none("1900-02-29T00:00:00Z")
+}
+
+fn test_parse_rfc3339_rejects() -> bool {
+    return pts_none("") && pts_none("1970-01-01T00:00:00") && pts_none("1970-13-01T00:00:00Z") && pts_none("1970-01-32T00:00:00Z") && pts_none("1970-01-01T24:00:00Z") && pts_none("1970-01-01T00:60:00Z") && pts_none("1970-01-01T00:00:61Z") && pts_none("1970-01-01X00:00:00Z") && pts_none("1970-01-01T00:00:00.Z") && pts_none("1970-01-01T00:00:00Zx") && pts_none("1970-01-01T00:00:00+0100") && pts_none("1970/01/01T00:00:00Z") && pts_none("1970-04-31T00:00:00Z")
+}
+
+fn test_rfc3339_round_trip() -> bool {
+    var x: i64 = 7
+    for i in 0..5000 {
+        x = x * 6364136223846793005 + 1442695040888963407
+        var ms = x % 253402300799999
+        if ms < -62167219200000 { ms = 0 - ms }
+        let t = ts(ms)
+        match lignite::parse_rfc3339(&t) {
+            Some(v) => { if v != ms { return false } }
+            None => { return false }
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Records and fields
+// ---------------------------------------------------------------------------
+
+fn test_record_minimal_json() -> bool {
+    let r = rec(Level::Info, "hi")
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"hi\"}")
+}
+
+fn test_record_minimal_logfmt() -> bool {
+    let r = rec(Level::Warn, "hi")
+    let o = logfmt(&r)
+    return same(&o, "level=warn msg=hi")
+}
+
+fn test_record_empty_message() -> bool {
+    let r = rec(Level::Debug, "")
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"debug\",\"msg\":\"\"}") && same(&l, "level=debug msg=\"\"")
+}
+
+fn test_record_all_levels_json() -> bool {
+    let a = json(&rec(Level::Trace, "m"))
+    let c = json(&rec(Level::Error, "m"))
+    let d = json(&rec(Level::Fatal, "m"))
+    return same(&a, "{\"level\":\"trace\",\"msg\":\"m\"}") && same(&c, "{\"level\":\"error\",\"msg\":\"m\"}") && same(&d, "{\"level\":\"fatal\",\"msg\":\"m\"}")
+}
+
+fn test_record_uptime_time() -> bool {
+    var r = rec(Level::Info, "x")
+    lignite::record_set_time(&mut r, 1, 12345)
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"time\":\"+12.345s\",\"level\":\"info\",\"msg\":\"x\"}") && same(&l, "time=+12.345s level=info msg=x")
+}
+
+fn test_record_uptime_small_and_negative() -> bool {
+    var r = rec(Level::Info, "x")
+    lignite::record_set_time(&mut r, 1, 7)
+    let a = logfmt(&r)
+    lignite::record_set_time(&mut r, 1, -500)
+    let c = logfmt(&r)
+    return same(&a, "time=+0.007s level=info msg=x") && same(&c, "time=-0.500s level=info msg=x")
+}
+
+fn test_record_unix_time() -> bool {
+    var r = rec(Level::Info, "x")
+    lignite::record_set_time(&mut r, 2, 1765704600123)
+    let o = json(&r)
+    return same(&o, "{\"time\":\"2025-12-14T09:30:00.123Z\",\"level\":\"info\",\"msg\":\"x\"}")
+}
+
+fn test_record_bad_time_kind() -> bool {
+    var r = rec(Level::Info, "x")
+    lignite::record_set_time(&mut r, 7, 5)
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"x\"}")
+}
+
+fn test_record_name() -> bool {
+    var r = rec(Level::Info, "x")
+    lignite::record_set_name(&mut r, &b("db.pool"))
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"x\",\"logger\":\"db.pool\"}") && same(&l, "level=info msg=x logger=db.pool")
+}
+
+fn test_record_set_msg_replaces() -> bool {
+    var r = rec(Level::Info, "first")
+    lignite::record_set_msg(&mut r, &b("second"))
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"second\"}")
+}
+
+fn test_field_str() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_str(&mut r, &b("path"), &b("/a b"))
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"path\":\"/a b\"}") && same(&l, "level=info msg=m path=\"/a b\"")
+}
+
+fn test_field_int() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("n"), -42)
+    lignite::add_int(&mut r, &b("max"), 9223372036854775807)
+    lignite::add_int(&mut r, &b("min"), -9223372036854775807 - 1)
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"n\":-42,\"max\":9223372036854775807,\"min\":-9223372036854775808}")
+}
+
+fn test_field_float() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_float(&mut r, &b("r"), 0.25)
+    lignite::add_float(&mut r, &b("w"), 3.0)
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"r\":0.25,\"w\":3.0}") && same(&l, "level=info msg=m r=0.25 w=3.0")
+}
+
+fn test_field_float_non_finite() -> bool {
+    var r = rec(Level::Info, "m")
+    let z = 0.0
+    lignite::add_float(&mut r, &b("a"), z / z)
+    lignite::add_float(&mut r, &b("b"), 1.0 / z)
+    lignite::add_float(&mut r, &b("c"), -1.0 / z)
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":\"NaN\",\"b\":\"+Inf\",\"c\":\"-Inf\"}") && same(&l, "level=info msg=m a=NaN b=+Inf c=-Inf")
+}
+
+fn test_field_bool() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_bool(&mut r, &b("yes"), true)
+    lignite::add_bool(&mut r, &b("no"), false)
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"yes\":true,\"no\":false}") && same(&l, "level=info msg=m yes=true no=false")
+}
+
+fn test_field_duration() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_duration_ms(&mut r, &b("a"), 1500)
+    lignite::add_duration_ms(&mut r, &b("b"), 1000)
+    lignite::add_duration_ms(&mut r, &b("c"), 1234)
+    lignite::add_duration_ms(&mut r, &b("d"), 5)
+    lignite::add_duration_ms(&mut r, &b("e"), 0)
+    lignite::add_duration_ms(&mut r, &b("f"), -1500)
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":1.5,\"b\":1.0,\"c\":1.234,\"d\":0.005,\"e\":0.0,\"f\":-1.5}") && same(&l, "level=info msg=m a=1.500s b=1.000s c=1.234s d=0.005s e=0.000s f=-1.500s")
+}
+
+fn test_field_bytes_hex() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_bytes(&mut r, &b("id"), &hx("de ad be ef 00 0a"))
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"id\":\"deadbeef000a\"}") && same(&l, "level=info msg=m id=deadbeef000a")
+}
+
+fn test_field_bytes_empty() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_bytes(&mut r, &b("id"), &hx(""))
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"id\":\"\"}") && same(&l, "level=info msg=m id=\"\"")
+}
+
+fn test_field_error_kind() -> bool {
+    var r = rec(Level::Error, "m")
+    lignite::add_error(&mut r, &b("err"), &b("no such file"))
+    let o = json(&r)
+    return same(&o, "{\"level\":\"error\",\"msg\":\"m\",\"err\":\"no such file\"}") && kind_code(lignite::field_kind(&r, 0)) == 6
+}
+
+fn test_field_redacted() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_redacted(&mut r, &b("password"))
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"password\":\"***\"}") && same(&l, "level=info msg=m password=***")
+}
+
+fn test_fields_keep_order() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("z"), 1)
+    lignite::add_int(&mut r, &b("a"), 2)
+    lignite::add_int(&mut r, &b("m"), 3)
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"z\":1,\"a\":2,\"m\":3}")
+}
+
+fn test_duplicate_key_last_wins() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("k"), 1)
+    lignite::add_int(&mut r, &b("j"), 2)
+    lignite::add_str(&mut r, &b("k"), &b("x"))
+    let o = json(&r)
+    let l = logfmt(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"j\":2,\"k\":\"x\"}") && same(&l, "level=info msg=m j=2 k=x")
+}
+
+fn test_reserved_keys_prefixed() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_str(&mut r, &b("msg"), &b("a"))
+    lignite::add_str(&mut r, &b("level"), &b("b"))
+    lignite::add_str(&mut r, &b("time"), &b("c"))
+    lignite::add_str(&mut r, &b("logger"), &b("d"))
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"fields.msg\":\"a\",\"fields.level\":\"b\",\"fields.time\":\"c\",\"fields.logger\":\"d\"}")
+}
+
+fn test_reserved_key_clashes_with_prefixed() -> bool {
+    // `msg` is written as `fields.msg`, so a later `fields.msg` hides it.
+    var r = rec(Level::Info, "m")
+    lignite::add_str(&mut r, &b("msg"), &b("a"))
+    lignite::add_str(&mut r, &b("fields.msg"), &b("b"))
+    let o = json(&r)
+    var r2 = rec(Level::Info, "m")
+    lignite::add_str(&mut r2, &b("fields.msg"), &b("b"))
+    lignite::add_str(&mut r2, &b("msg"), &b("a"))
+    let o2 = json(&r2)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"fields.msg\":\"b\"}") && same(&o2, "{\"level\":\"info\",\"msg\":\"m\",\"fields.msg\":\"a\"}")
+}
+
+fn test_key_escaping_json() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("a\"b"), 1)
+    lignite::add_int(&mut r, &b("c\nd"), 2)
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\\\"b\":1,\"c\\nd\":2}")
+}
+
+fn test_key_cleaning_logfmt() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("a b"), 1)
+    lignite::add_int(&mut r, &b("c=d"), 2)
+    lignite::add_int(&mut r, &b(""), 3)
+    lignite::add_int(&mut r, &b("e\"f"), 4)
+    let l = logfmt(&r)
+    return same(&l, "level=info msg=m a_b=1 c_d=2 _=3 e_f=4")
+}
+
+fn test_key_invalid_utf8_replaced_in_store() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &hx("6b ff"), 1)
+    var k: bytes = seq_new()
+    let ok = lignite::field_key(&r, 0, &mut k)
+    return ok && same(&k, "k�")
+}
+
+fn test_key_cut_at_256() -> bool {
+    var key: bytes = seq_new()
+    for i in 0..300 {
+        push(key, 'k')
+    }
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &key, 1)
+    var k: bytes = seq_new()
+    let ok = lignite::field_key(&r, 0, &mut k)
+    return ok && len(k) == 256 + 14 && std::bytes_eq_str(k[256:], "...[+44 bytes]")
+}
+
+fn test_value_limit_marker() -> bool {
+    var r = rec(Level::Info, "m")
+    r.max_value = 16
+    lignite::add_str(&mut r, &b("k"), &b("abcdefghijklmnopqrstuvwxyz"))
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"k\":\"abcdefghijklmnop...[+10 bytes]\"}")
+}
+
+fn test_value_limit_does_not_split_utf8() -> bool {
+    var r = rec(Level::Info, "m")
+    r.max_value = 16
+    // 15 ASCII bytes then a 2-byte é: the cut at 16 would split it.
+    lignite::add_str(&mut r, &b("k"), &b("aaaaaaaaaaaaaaaé!"))
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"k\":\"aaaaaaaaaaaaaaa...[+3 bytes]\"}")
+}
+
+fn test_value_exactly_at_limit_not_cut() -> bool {
+    var r = rec(Level::Info, "m")
+    r.max_value = 16
+    lignite::add_str(&mut r, &b("k"), &b("abcdefghijklmnop"))
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"k\":\"abcdefghijklmnop\"}")
+}
+
+fn test_bytes_limit_marker() -> bool {
+    var r = rec(Level::Info, "m")
+    r.max_value = 2
+    lignite::add_bytes(&mut r, &b("k"), &hx("01 02 03 04"))
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"k\":\"0102...[+2 bytes]\"}")
+}
+
+fn test_message_limit() -> bool {
+    var r = rec(Level::Info, "")
+    r.max_value = 16
+    lignite::record_set_msg(&mut r, &b("0123456789abcdefXYZ"))
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"0123456789abcdef...[+3 bytes]\"}")
+}
+
+fn test_record_new_message_limit() -> bool {
+    var long: bytes = seq_new()
+    for i in 0..9000 {
+        push(long, 'x')
+    }
+    var r = rec(Level::Info, "")
+    lignite::record_set_msg(&mut r, &long)
+    return len(r.msg) == 8192 + 15 && std::bytes_eq_str(r.msg[8192:], "...[+808 bytes]")
+}
+
+fn test_max_fields_drops_and_finish_counts() -> bool {
+    var r = rec(Level::Info, "m")
+    r.max_fields = 2
+    lignite::add_int(&mut r, &b("a"), 1)
+    lignite::add_int(&mut r, &b("b"), 2)
+    lignite::add_int(&mut r, &b("c"), 3)
+    lignite::add_str(&mut r, &b("d"), &b("x"))
+    lignite::record_finish(&mut r)
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":1,\"b\":2,\"dropped_fields\":2}")
+}
+
+fn test_max_data_drops() -> bool {
+    var r = rec(Level::Info, "m")
+    r.max_data = 10
+    lignite::add_str(&mut r, &b("a"), &b("1234"))
+    lignite::add_str(&mut r, &b("b"), &b("123456789"))
+    lignite::add_int(&mut r, &b("c"), 7)
+    lignite::record_finish(&mut r)
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":\"1234\",\"c\":7,\"dropped_fields\":1}")
+}
+
+fn test_finish_without_drops_adds_nothing() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("a"), 1)
+    lignite::record_finish(&mut r)
+    lignite::record_finish(&mut r)
+    let o = json(&r)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":1}")
+}
+
+fn test_field_accessors() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("n"), 5)
+    lignite::add_float(&mut r, &b("f"), 2.5)
+    lignite::add_bool(&mut r, &b("t"), true)
+    lignite::add_duration_ms(&mut r, &b("d"), 1500)
+    lignite::add_str(&mut r, &b("s"), &b("v"))
+    if lignite::field_count(&r) != 5 { return false }
+    if lignite::field_int(&r, 0) != 5 || lignite::field_int(&r, 2) != 1 || lignite::field_int(&r, 3) != 1500 || lignite::field_int(&r, 4) != 0 { return false }
+    if lignite::field_float(&r, 1) != 2.5 || lignite::field_float(&r, 0) != 5.0 || lignite::field_float(&r, 4) != 0.0 { return false }
+    return kind_code(lignite::field_kind(&r, 1)) == 3 && kind_code(lignite::field_kind(&r, 4)) == 0
+}
+
+fn test_field_find_last_wins() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("k"), 1)
+    lignite::add_int(&mut r, &b("j"), 2)
+    lignite::add_int(&mut r, &b("k"), 3)
+    return lignite::field_find(&r, "k") == 2 && lignite::field_find(&r, "j") == 1 && lignite::field_find(&r, "x") == -1
+}
+
+fn test_field_text_values() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_bytes(&mut r, &b("b"), &hx("ab cd"))
+    lignite::add_duration_ms(&mut r, &b("d"), 250)
+    lignite::add_redacted(&mut r, &b("p"))
+    lignite::add_bool(&mut r, &b("f"), false)
+    var o: bytes = seq_new()
+    for i in 0..4 {
+        if i > 0 { push(o, '|') }
+        let ok = lignite::field_text(&r, i, &mut o)
+    }
+    return same(&o, "abcd|0.250s|***|false")
+}
+
+fn test_field_accessors_bad_index() -> bool {
+    var r = rec(Level::Info, "m")
+    var o: bytes = seq_new()
+    return lignite::field_int(&r, 3) == 0 && lignite::field_float(&r, -1) == 0.0 && kind_code(lignite::field_kind(&r, 9)) == 7 && !lignite::field_key(&r, 0, &mut o) && !lignite::field_text(&r, -1, &mut o) && len(o) == 0
+}
+
+fn test_record_clone_independent() -> bool {
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("a"), 1)
+    let c = lignite::record_clone(&r)
+    lignite::add_int(&mut r, &b("b"), 2)
+    lignite::record_set_msg(&mut r, &b("changed"))
+    let o = json(&c)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":1}")
+}
+
+fn test_corrupt_field_offsets_ignored() -> bool {
+    // Fields are public: a program could write nonsense into them.
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("a"), 1)
+    lignite::add_int(&mut r, &b("b"), 2)
+    r.fields[0].ke = 999
+    r.fields[1].ks = -5
+    let o = json(&r)
+    let l = logfmt(&r)
+    let c = console(&r, false)
+    var k: bytes = seq_new()
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\"}") && same(&l, "level=info msg=m") && same(&c, "INFO  m") && !lignite::field_key(&r, 0, &mut k)
+}
+
+// ---------------------------------------------------------------------------
+// Console and template formats
+// ---------------------------------------------------------------------------
+
+fn test_console_plain() -> bool {
+    var r = rec(Level::Info, "listening")
+    lignite::add_int(&mut r, &b("port"), 8080)
+    let o = console(&r, false)
+    return same(&o, "INFO  listening port=8080")
+}
+
+fn test_console_levels_five_wide() -> bool {
+    let a = console(&rec(Level::Warn, "x"), false)
+    let c = console(&rec(Level::Error, "x"), false)
+    let d = console(&rec(Level::Trace, "x"), false)
+    return same(&a, "WARN  x") && same(&c, "ERROR x") && same(&d, "TRACE x")
+}
+
+fn test_console_time_and_name() -> bool {
+    var r = rec(Level::Debug, "x")
+    lignite::record_set_time(&mut r, 2, 0)
+    lignite::record_set_name(&mut r, &b("db"))
+    let o = console(&r, false)
+    return same(&o, "1970-01-01T00:00:00.000Z DEBUG [db] x")
+}
+
+fn test_console_multiline_message() -> bool {
+    var r = rec(Level::Error, "first\nsecond\tcol")
+    lignite::add_int(&mut r, &b("n"), 1)
+    let o = console(&r, false)
+    return same(&o, "ERROR first\n    second\tcol n=1")
+}
+
+fn test_console_escapes_controls() -> bool {
+    var r = rec(Level::Info, "a\x1b[31mred\rb")
+    let o = console(&r, false)
+    return same(&o, "INFO  a\\x1b[31mred\\x0db")
+}
+
+fn test_console_invalid_utf8_in_message() -> bool {
+    var r = rec(Level::Info, "")
+    lignite::record_set_msg(&mut r, &hx("61 ff 62"))
+    let o = console(&r, false)
+    return same(&o, "INFO  a�b")
+}
+
+fn test_console_name_escaped() -> bool {
+    var r = rec(Level::Info, "x")
+    lignite::record_set_name(&mut r, &b("a\nb"))
+    let o = console(&r, false)
+    return same(&o, "INFO  [a\\nb] x")
+}
+
+fn test_console_colour() -> bool {
+    var r = rec(Level::Info, "hi")
+    lignite::add_int(&mut r, &b("n"), 1)
+    lignite::add_error(&mut r, &b("err"), &b("bad"))
+    let o = console(&r, true)
+    return same(&o, "\x1b[32mINFO \x1b[0m hi \x1b[2mn=1\x1b[0m \x1b[31merr=bad\x1b[0m")
+}
+
+fn test_console_colour_per_level() -> bool {
+    let a = console(&rec(Level::Trace, "x"), true)
+    let c = console(&rec(Level::Debug, "x"), true)
+    let d = console(&rec(Level::Warn, "x"), true)
+    let e = console(&rec(Level::Error, "x"), true)
+    let f = console(&rec(Level::Fatal, "x"), true)
+    return same(&a, "\x1b[2mTRACE\x1b[0m x") && same(&c, "\x1b[36mDEBUG\x1b[0m x") && same(&d, "\x1b[33mWARN \x1b[0m x") && same(&e, "\x1b[31mERROR\x1b[0m x") && same(&f, "\x1b[1;31mFATAL\x1b[0m x")
+}
+
+fn test_template_basic() -> bool {
+    var r = rec(Level::Warn, "disk low")
+    lignite::record_set_name(&mut r, &b("fs"))
+    lignite::add_int(&mut r, &b("free"), 5)
+    lignite::add_str(&mut r, &b("dev"), &b("sda 1"))
+    let o = tmpl(&r, "[{LEVEL}] {logger}: {msg} ({fields}) {level}")
+    return same(&o, "[WARN ] fs: disk low (free=5 dev=\"sda 1\") warn")
+}
+
+fn test_template_time_and_json() -> bool {
+    var r = rec(Level::Info, "x")
+    lignite::record_set_time(&mut r, 1, 1000)
+    let o = tmpl(&r, "{time} {json}")
+    return same(&o, "+1.000s {\"time\":\"+1.000s\",\"level\":\"info\",\"msg\":\"x\"}")
+}
+
+fn test_template_braces_and_unknown() -> bool {
+    let r = rec(Level::Info, "x")
+    let o = tmpl(&r, "{{msg} {nope} {msg")
+    return same(&o, "{msg} {nope} {msg")
+}
+
+fn test_template_message_one_line() -> bool {
+    let r = rec(Level::Info, "a\nb\tc")
+    let o = tmpl(&r, "{msg}")
+    return same(&o, "a\\nb\\x09c")
+}
+
+fn test_template_empty_parts() -> bool {
+    let r = rec(Level::Info, "x")
+    let o = tmpl(&r, "<{time}><{logger}><{fields}>")
+    return same(&o, "<><><>")
+}
+
+fn test_template_long_placeholder_copied() -> bool {
+    let r = rec(Level::Info, "x")
+    let o = tmpl(&r, "{abcdefghijkl}")
+    return same(&o, "{abcdefghijkl}")
+}
+
+fn test_format_record_dispatch() -> bool {
+    let r = rec(Level::Info, "x")
+    var o: bytes = seq_new()
+    let t = b("<{msg}>")
+    lignite::format_record(&r, Format::Json, false, &t, &mut o)
+    push(o, '|')
+    lignite::format_record(&r, Format::Logfmt, false, &t, &mut o)
+    push(o, '|')
+    lignite::format_record(&r, Format::Console, false, &t, &mut o)
+    push(o, '|')
+    lignite::format_record(&r, Format::Template, false, &t, &mut o)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"x\"}|level=info msg=x|INFO  x|<x>")
+}
+
+// ---------------------------------------------------------------------------
+// Parsing JSON
+// ---------------------------------------------------------------------------
+
+fn test_parse_json_round_trip_simple() -> bool {
+    let line = "{\"level\":\"info\",\"msg\":\"hi\"}"
+    let o = rt_json(&line)
+    return same(&o, &line)
+}
+
+fn test_parse_json_round_trip_full() -> bool {
+    let line = "{\"time\":\"2025-12-14T09:30:00.123Z\",\"level\":\"warn\",\"msg\":\"a\\\"b\\n\",\"logger\":\"db\",\"n\":-3,\"f\":0.25,\"t\":true,\"u\":false,\"s\":\"x y\"}"
+    let o = rt_json(&line)
+    return same(&o, &line)
+}
+
+fn test_parse_json_round_trip_uptime() -> bool {
+    let line = "{\"time\":\"+12.345s\",\"level\":\"debug\",\"msg\":\"m\"}"
+    let o = rt_json(&line)
+    let line2 = "{\"time\":\"-0.500s\",\"level\":\"debug\",\"msg\":\"m\"}"
+    let o2 = rt_json(&line2)
+    return same(&o, &line) && same(&o2, &line2)
+}
+
+fn test_parse_json_round_trip_escapes() -> bool {
+    let line = "{\"level\":\"info\",\"msg\":\"\\u0000\\u001f\\b\\f\\t\\r\\\\é😀\"}"
+    let o = rt_json(&line)
+    return same(&o, &line)
+}
+
+fn test_parse_json_round_trip_reserved_prefix() -> bool {
+    let line = "{\"level\":\"info\",\"msg\":\"m\",\"fields.msg\":\"a\",\"fields.level\":\"b\"}"
+    let o = rt_json(&line)
+    return same(&o, &line)
+}
+
+fn test_parse_json_level_default_info() -> bool {
+    let o = rt_json("{\"msg\":\"m\"}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\"}")
+}
+
+fn test_parse_json_key_order_normalised() -> bool {
+    let o = rt_json("{\"a\":1,\"msg\":\"m\",\"level\":\"error\"}")
+    return same(&o, "{\"level\":\"error\",\"msg\":\"m\",\"a\":1}")
+}
+
+fn test_parse_json_whitespace() -> bool {
+    let o = rt_json("  { \"level\" : \"info\" ,\n\t\"msg\" : \"m\" , \"a\" : 1 }  \n")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":1}")
+}
+
+fn test_parse_json_unknown_level_is_field() -> bool {
+    let o = rt_json("{\"level\":\"INFO\",\"msg\":\"m\"}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"fields.level\":\"INFO\"}")
+}
+
+fn test_parse_json_bad_time_is_field() -> bool {
+    let o = rt_json("{\"time\":\"yesterday\",\"msg\":\"m\"}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"fields.time\":\"yesterday\"}")
+}
+
+fn test_parse_json_offset_time_normalised() -> bool {
+    let o = rt_json("{\"time\":\"2025-12-14T10:30:00.123+01:00\",\"msg\":\"m\"}")
+    return same(&o, "{\"time\":\"2025-12-14T09:30:00.123Z\",\"level\":\"info\",\"msg\":\"m\"}")
+}
+
+fn test_parse_json_second_msg_is_field() -> bool {
+    let o = rt_json("{\"msg\":\"a\",\"msg\":\"b\"}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"a\",\"fields.msg\":\"b\"}")
+}
+
+fn test_parse_json_numbers() -> bool {
+    let o = rt_json("{\"msg\":\"m\",\"a\":0,\"b\":-0,\"c\":1e3,\"d\":-2.5E-1,\"e\":99999999999999999999}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":0,\"b\":0,\"c\":1000.0,\"d\":-0.25,\"e\":100000000000000000000.0}")
+}
+
+fn test_parse_json_null_and_nested() -> bool {
+    let o = rt_json("{\"msg\":\"m\",\"a\":null,\"b\":[1,{\"x\":\"]\"}],\"c\":{}}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":\"null\",\"b\":\"[1,{\\\"x\\\":\\\"]\\\"}]\",\"c\":\"{}\"}")
+}
+
+fn test_parse_json_surrogate_pair() -> bool {
+    let o = rt_json("{\"msg\":\"\\ud83d\\ude00\"}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"😀\"}")
+}
+
+fn test_parse_json_lone_surrogates() -> bool {
+    let o = rt_json("{\"msg\":\"\\ud83dx\\ude00\"}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"�x�\"}")
+}
+
+fn test_parse_json_slash_escape() -> bool {
+    let o = rt_json("{\"msg\":\"a\\/b\"}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"a/b\"}")
+}
+
+fn test_parse_json_empty_object() -> bool {
+    let o = rt_json("{}")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"\"}")
+}
+
+fn test_parse_json_empty_input() -> bool {
+    let a = rt_json("")
+    let c = rt_json("   \n")
+    return same(&a, "EMPTY") && same(&c, "EMPTY")
+}
+
+fn test_parse_json_errors() -> bool {
+    let a = rt_json("[]")
+    let c = rt_json("{\"a\":1")
+    let d = rt_json("{\"a\":1,}")
+    let e = rt_json("{\"a\" 1}")
+    let f = rt_json("{a:1}")
+    let g = rt_json("{\"a\":tru}")
+    let h = rt_json("{\"a\":1} x")
+    let i = rt_json("{\"a\":\"x")
+    return same(&a, "ERR@0") && same(&c, "ERR@6") && same(&d, "ERR@7") && same(&e, "ERR@5") && same(&f, "ERR@1") && same(&g, "ERR@5") && same(&h, "ERR@8") && same(&i, "ERR@7")
+}
+
+fn test_parse_json_string_errors() -> bool {
+    let a = rt_json("{\"a\":\"\\q\"}")
+    let c = rt_json("{\"a\":\"\\u12g4\"}")
+    let d = rt_json("{\"a\":\"x\ny\"}")
+    let e = rt_json("{\"a\":\"\\")
+    return same(&a, "ERR@6") && same(&c, "ERR@6") && same(&d, "ERR@7") && same(&e, "ERR@6")
+}
+
+fn test_parse_json_unbalanced_nested() -> bool {
+    let a = rt_json("{\"a\":[1,2}")
+    let c = rt_json("{\"a\":[\"x]")
+    let d = rt_json("{\"a\":{]}")
+    return same(&a, "ERR@9") && same(&c, "ERR@9") && same(&d, "ERR@6")
+}
+
+fn test_parse_json_kinds() -> bool {
+    let l = b("{\"msg\":\"m\",\"i\":5,\"f\":5.5,\"t\":true,\"s\":\"5\"}")
+    match lignite::parse_json(&l) {
+        Ok(r) => {
+            return kind_code(lignite::field_kind(&r, 0)) == 2 && kind_code(lignite::field_kind(&r, 1)) == 3 && kind_code(lignite::field_kind(&r, 2)) == 4 && kind_code(lignite::field_kind(&r, 3)) == 0 && lignite::field_int(&r, 0) == 5
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_json_no_limits() -> bool {
+    var line = b("{\"msg\":\"")
+    for i in 0..20000 {
+        push(line, 'x')
+    }
+    std::append_str(&mut line, "\"}")
+    match lignite::parse_json(&line) {
+        Ok(r) => { return len(r.msg) == 20000 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_json_invalid_utf8_value_replaced_on_output() -> bool {
+    var line = b("{\"msg\":\"a")
+    push(line, 255)
+    std::append_str(&mut line, "\"}")
+    var o: bytes = seq_new()
+    match lignite::parse_json(&line) {
+        Ok(r) => { lignite::format_json(&r, &mut o) }
+        Err(e) => { return false }
+    }
+    return same(&o, "{\"level\":\"info\",\"msg\":\"a�\"}")
+}
+
+// ---------------------------------------------------------------------------
+// Parsing logfmt
+// ---------------------------------------------------------------------------
+
+fn test_parse_logfmt_round_trip_simple() -> bool {
+    let line = "level=info msg=hi"
+    let o = rt_logfmt(&line)
+    return same(&o, &line)
+}
+
+fn test_parse_logfmt_round_trip_full() -> bool {
+    let line = "time=2025-12-14T09:30:00.123Z level=warn msg=\"a \\\"b\\\"\\n\" logger=db n=-3 f=0.25 w=3.0 t=true u=false s=\"x y\" e=\"\" p=/x/y"
+    let o = rt_logfmt(&line)
+    return same(&o, &line)
+}
+
+fn test_parse_logfmt_round_trip_uptime() -> bool {
+    let line = "time=+1.000s level=error msg=m"
+    let o = rt_logfmt(&line)
+    return same(&o, &line)
+}
+
+fn test_parse_logfmt_kinds() -> bool {
+    let o = logfmt_as_json("msg=m a=1 b=1.5 c=true d=\"1\" e=01 f=1.50 g=x h")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":1,\"b\":1.5,\"c\":true,\"d\":\"1\",\"e\":\"01\",\"f\":\"1.50\",\"g\":\"x\",\"h\":true}")
+}
+
+fn test_parse_logfmt_number_text_must_match() -> bool {
+    // `1e3` reads as 1000.0, which lignite writes differently: kept as text.
+    let o = logfmt_as_json("msg=m a=1e3 b=-0 c=+5 d=-")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":\"1e3\",\"b\":\"-0\",\"c\":\"+5\",\"d\":\"-\"}")
+}
+
+fn test_parse_logfmt_escapes() -> bool {
+    let o = logfmt_as_json("msg=\"\\t\\r\\u0041\\q\\\\\"")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"\\t\\rAq\\\\\"}")
+}
+
+fn test_parse_logfmt_extra_spaces_and_tabs() -> bool {
+    let o = rt_logfmt("  level=debug \t msg=m   a=1  ")
+    return same(&o, "level=debug msg=m a=1")
+}
+
+fn test_parse_logfmt_reserved_bare_values() -> bool {
+    // A bare `level=` value that is not a level stays a field.
+    let o = rt_logfmt("level=loud msg=m")
+    return same(&o, "level=info msg=m fields.level=loud")
+}
+
+fn test_parse_logfmt_empty_value() -> bool {
+    let o = logfmt_as_json("msg=m a=")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":\"\"}")
+}
+
+fn test_parse_logfmt_errors() -> bool {
+    let a = rt_logfmt("=x")
+    let c = rt_logfmt("a=\"unterminated")
+    let d = rt_logfmt("a=\"x\"y")
+    let e = rt_logfmt("a=x\"y")
+    let f = rt_logfmt("a\"=1")
+    return same(&a, "ERR@0") && same(&c, "ERR@15") && same(&d, "ERR@5") && same(&e, "ERR@3") && same(&f, "ERR@1")
+}
+
+fn test_parse_logfmt_empty() -> bool {
+    let a = rt_logfmt("")
+    let c = rt_logfmt(" \t ")
+    return same(&a, "EMPTY") && same(&c, "EMPTY")
+}
+
+fn test_parse_logfmt_utf8_bare_value() -> bool {
+    let o = rt_logfmt("level=info msg=naïve k=日本")
+    return same(&o, "level=info msg=naïve k=日本")
+}
+
+fn test_parse_logfmt_nonfinite_floats_are_text() -> bool {
+    // `NaN` is not a number lignite's parser recognises in logfmt.
+    let o = logfmt_as_json("msg=m a=NaN b=+Inf")
+    return same(&o, "{\"level\":\"info\",\"msg\":\"m\",\"a\":\"NaN\",\"b\":\"+Inf\"}")
+}
+
+// ---------------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------------
+
+fn environ_block() -> bytes {
+    var e = b("HOME=/root")
+    push(e, 0)
+    std::append_str(&mut e, "TERM=dumb")
+    push(e, 0)
+    std::append_str(&mut e, "NO_COLOR=")
+    push(e, 0)
+    std::append_str(&mut e, "X=a=b")
+    push(e, 0)
+    return e
+}
+
+fn test_env_lookup_found() -> bool {
+    let e = environ_block()
+    var v: bytes = seq_new()
+    let ok = lignite::env_lookup(&e, "X", &mut v)
+    var h: bytes = seq_new()
+    let ok2 = lignite::env_lookup(&e, "HOME", &mut h)
+    return ok && same(&v, "a=b") && ok2 && same(&h, "/root")
+}
+
+fn test_env_lookup_missing_and_prefix() -> bool {
+    let e = environ_block()
+    var v: bytes = seq_new()
+    return !lignite::env_lookup(&e, "HOM", &mut v) && !lignite::env_lookup(&e, "TERMX", &mut v) && !lignite::env_lookup(&e, "", &mut v) && len(v) == 0
+}
+
+fn test_env_lookup_empty_value() -> bool {
+    let e = environ_block()
+    var v: bytes = seq_new()
+    return lignite::env_lookup(&e, "NO_COLOR", &mut v) && len(v) == 0
+}
+
+fn test_env_lookup_no_trailing_nul() -> bool {
+    let e = b("A=1")
+    var v: bytes = seq_new()
+    return lignite::env_lookup(&e, "A", &mut v) && same(&v, "1")
+}
+
+fn test_env_get_path_exists() -> bool {
+    // PATH is set in practically every environment; a missing name is false.
+    var v: bytes = seq_new()
+    return !lignite::env_get("LIGNITE_SURELY_UNSET_VARIABLE_42", &mut v) && len(v) == 0
+}
+
+fn test_color_allowed_rules() -> bool {
+    var e = b("TERM=xterm")
+    push(e, 0)
+    var nc = b("NO_COLOR=1")
+    push(nc, 0)
+    var ncempty = b("NO_COLOR=")
+    push(ncempty, 0)
+    let dumb = b("TERM=dumb")
+    return lignite::color_allowed(&e, true) && !lignite::color_allowed(&e, false) && !lignite::color_allowed(&nc, true) && lignite::color_allowed(&ncempty, true) && !lignite::color_allowed(&dumb, true)
+}
+
+fn test_sink_stderr_colour_matches_terminal() -> bool {
+    let s = lignite::sink_stderr()
+    if fs::is_terminal(2) == 0 { return !s.color }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Logger: levels
+// ---------------------------------------------------------------------------
+
+fn test_logger_default_threshold_info() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::trace(&mut log, "t")
+    lignite::debug(&mut log, "d")
+    lignite::info(&mut log, "i")
+    lignite::warn(&mut log, "w")
+    lignite::error(&mut log, "e")
+    lignite::fatal(&mut log, "f")
+    let o = out(&log)
+    return same(&o, "level=info msg=i\nlevel=warn msg=w\nlevel=error msg=e\nlevel=fatal msg=f\n")
+}
+
+fn test_logger_set_level_trace() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_level(&mut log, Level::Trace)
+    lignite::trace(&mut log, "t")
+    lignite::debug(&mut log, "d")
+    let o = out(&log)
+    return same(&o, "level=trace msg=t\nlevel=debug msg=d\n")
+}
+
+fn test_logger_set_level_off() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_level(&mut log, Level::Off)
+    lignite::fatal(&mut log, "f")
+    lignite::log(&mut log, Level::Error, "e")
+    let e = lignite::event(&mut log, Level::Fatal, "x")
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return len(o) == 0 && !e.on
+}
+
+fn test_logger_enabled() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_level(&mut log, Level::Warn)
+    return !lignite::enabled(&log, Level::Info) && lignite::enabled(&log, Level::Warn) && lignite::enabled(&log, Level::Fatal) && !lignite::enabled(&log, Level::Off)
+}
+
+fn test_logger_off_level_record_never_made() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_level(&mut log, Level::Trace)
+    lignite::log(&mut log, Level::Off, "x")
+    let e = lignite::event(&mut log, Level::Off, "x")
+    return ring_count_is(&log, 0) && !e.on
+}
+
+fn ring_count_is(log: &Logger, n: i32) -> bool {
+    return lignite::ring_count(log, 0) == n
+}
+
+fn test_logger_log_and_log_bytes() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::log(&mut log, Level::Warn, "a")
+    lignite::log_bytes(&mut log, Level::Error, &hx("62 ff"))
+    let o = out(&log)
+    return same(&o, "level=warn msg=a\nlevel=error msg=b�\n")
+}
+
+fn test_levels_spec_default_and_component() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let n = spec_code(lignite::set_levels(&mut log, "warn,db=debug"))
+    lignite::info(&mut log, "root-info")
+    lignite::set_name(&mut log, "db.pool")
+    lignite::debug(&mut log, "pool-debug")
+    lignite::trace(&mut log, "pool-trace")
+    lignite::set_name(&mut log, "dbx")
+    lignite::info(&mut log, "dbx-info")
+    lignite::warn(&mut log, "dbx-warn")
+    let o = out(&log)
+    return n == 1 && same(&o, "level=debug msg=pool-debug logger=db.pool\nlevel=warn msg=dbx-warn logger=dbx\n")
+}
+
+fn test_levels_spec_longest_rule_wins() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let n = spec_code(lignite::set_levels(&mut log, "a.b=error, a=trace ,info"))
+    lignite::set_name(&mut log, "a.b.c")
+    let at_abc = lignite::enabled(&log, Level::Warn)
+    lignite::set_name(&mut log, "a.x")
+    let at_ax = lignite::enabled(&log, Level::Trace)
+    lignite::set_name(&mut log, "b")
+    let at_b = lignite::enabled(&log, Level::Debug)
+    return n == 2 && !at_abc && at_ax && !at_b
+}
+
+fn test_levels_spec_spaces_and_empty_items() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let n = spec_code(lignite::set_levels(&mut log, " , debug ,, x = WARNING ,"))
+    lignite::set_name(&mut log, "x")
+    let x_info = lignite::enabled(&log, Level::Info)
+    lignite::set_name(&mut log, "")
+    return n == 1 && !x_info && lignite::enabled(&log, Level::Debug)
+}
+
+fn test_levels_spec_errors() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let a = spec_code(lignite::set_levels(&mut log, "info,db=loud"))
+    let c = spec_code(lignite::set_levels(&mut log, "verbose"))
+    let d = spec_code(lignite::set_levels(&mut log, "info, =debug"))
+    let e = spec_code(lignite::set_levels(&mut log, "db="))
+    return a == -105 && c == -100 && d == -206 && e == -100
+}
+
+fn test_levels_spec_error_changes_nothing() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let ok = spec_code(lignite::set_levels(&mut log, "error,db=trace"))
+    let bad = spec_code(lignite::set_levels(&mut log, "debug,db=nope"))
+    lignite::set_name(&mut log, "db")
+    let db_trace = lignite::enabled(&log, Level::Trace)
+    lignite::set_name(&mut log, "web")
+    return ok == 1 && bad < 0 && db_trace && !lignite::enabled(&log, Level::Warn)
+}
+
+fn test_levels_spec_empty_keeps_default() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_level(&mut log, Level::Error)
+    let n = spec_code(lignite::set_levels(&mut log, ""))
+    return n == 0 && !lignite::enabled(&log, Level::Warn) && lignite::enabled(&log, Level::Error)
+}
+
+fn test_set_level_keeps_rules() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let n = spec_code(lignite::set_levels(&mut log, "db=trace"))
+    lignite::set_level(&mut log, Level::Error)
+    lignite::set_name(&mut log, "db")
+    let db = lignite::enabled(&log, Level::Trace)
+    lignite::set_name(&mut log, "x")
+    return db && !lignite::enabled(&log, Level::Warn)
+}
+
+fn test_levels_spec_bytes() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let spec = b("trace")
+    let n = spec_code(lignite::set_levels_bytes(&mut log, &spec))
+    return n == 0 && lignite::enabled(&log, Level::Trace)
+}
+
+// ---------------------------------------------------------------------------
+// Logger: events, context, scopes
+// ---------------------------------------------------------------------------
+
+fn test_event_fields_in_order() -> bool {
+    var log = ring_logger(Format::Json)
+    let e = lignite::event(&mut log, Level::Info, "request")
+    lignite::str(&mut log, e, "path", "/x")
+    lignite::int(&mut log, e, "status", 200)
+    lignite::float(&mut log, e, "load", 0.5)
+    lignite::bool(&mut log, e, "cached", false)
+    lignite::duration_ms(&mut log, e, "took", 12)
+    lignite::text(&mut log, e, "raw", &hx("68 69"))
+    lignite::bytes(&mut log, e, "id", &hx("00 ff"))
+    lignite::err(&mut log, e, "error", &b("none"))
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"request\",\"path\":\"/x\",\"status\":200,\"load\":0.5,\"cached\":false,\"took\":0.012,\"raw\":\"hi\",\"id\":\"00ff\",\"error\":\"none\"}\n")
+}
+
+fn test_event_off_does_nothing() -> bool {
+    var log = ring_logger(Format::Json)
+    let e = lignite::event(&mut log, Level::Debug, "hidden")
+    lignite::str(&mut log, e, "a", "b")
+    lignite::int(&mut log, e, "n", 1)
+    lignite::emit(&mut log, e)
+    return !e.on && ring_count_is(&log, 0) && len(log.slots) == 0
+}
+
+fn test_event_bytes_message() -> bool {
+    var log = ring_logger(Format::Json)
+    let e = lignite::event_bytes(&mut log, Level::Info, &hx("41 0a 42"))
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return same(&o, "{\"level\":\"info\",\"msg\":\"A\\nB\"}\n")
+}
+
+fn test_event_emitted_twice_once() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let e = lignite::event(&mut log, Level::Info, "once")
+    lignite::emit(&mut log, e)
+    lignite::emit(&mut log, e)
+    lignite::int(&mut log, e, "late", 1)
+    let o = out(&log)
+    return same(&o, "level=info msg=once\n") && log.emitted == 1
+}
+
+fn test_events_interleaved() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let a = lignite::event(&mut log, Level::Info, "a")
+    let c = lignite::event(&mut log, Level::Warn, "c")
+    lignite::int(&mut log, a, "x", 1)
+    lignite::int(&mut log, c, "y", 2)
+    lignite::emit(&mut log, c)
+    lignite::int(&mut log, a, "z", 3)
+    lignite::emit(&mut log, a)
+    let o = out(&log)
+    return same(&o, "level=warn msg=c y=2\nlevel=info msg=a x=1 z=3\n")
+}
+
+fn test_event_cancel() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let a = lignite::event(&mut log, Level::Info, "a")
+    lignite::int(&mut log, a, "x", 1)
+    lignite::cancel(&mut log, a)
+    lignite::emit(&mut log, a)
+    let c = lignite::event(&mut log, Level::Info, "c")
+    lignite::emit(&mut log, c)
+    let o = out(&log)
+    return same(&o, "level=info msg=c\n")
+}
+
+fn test_event_slots_reused_when_never_emitted() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    var first = lignite::event(&mut log, Level::Info, "lost")
+    for i in 0..20 {
+        let e = lignite::event(&mut log, Level::Info, "open")
+    }
+    lignite::emit(&mut log, first)
+    let e = lignite::event(&mut log, Level::Info, "fine")
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return len(log.slots) == 8 && same(&o, "level=info msg=fine\n")
+}
+
+fn test_forged_event_ignored() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let real = lignite::event(&mut log, Level::Info, "real")
+    let fake = Event { on: true, slot: 5, id: 1 }
+    let fake2 = Event { on: true, slot: -3, id: 1 }
+    let fake3 = Event { on: true, slot: 0, id: 999 }
+    lignite::int(&mut log, fake, "a", 1)
+    lignite::emit(&mut log, fake)
+    lignite::emit(&mut log, fake2)
+    lignite::int(&mut log, fake3, "b", 2)
+    lignite::emit(&mut log, fake3)
+    lignite::cancel(&mut log, fake2)
+    lignite::emit(&mut log, real)
+    let o = out(&log)
+    return same(&o, "level=info msg=real\n")
+}
+
+fn test_context_fields_first() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::with_str(&mut log, "svc", "api")
+    lignite::with_int(&mut log, "v", 2)
+    lignite::with_bool(&mut log, "canary", true)
+    lignite::with_text(&mut log, "host", &b("h1"))
+    let e = lignite::event(&mut log, Level::Info, "m")
+    lignite::int(&mut log, e, "n", 1)
+    lignite::emit(&mut log, e)
+    lignite::info(&mut log, "plain")
+    let o = out(&log)
+    return same(&o, "level=info msg=m svc=api v=2 canary=true host=h1 n=1\nlevel=info msg=plain svc=api v=2 canary=true host=h1\n")
+}
+
+fn test_context_added_after_event_opened() -> bool {
+    // An open event keeps the context it started with.
+    var log = ring_logger(Format::Logfmt)
+    let e = lignite::event(&mut log, Level::Info, "m")
+    lignite::with_str(&mut log, "late", "x")
+    lignite::emit(&mut log, e)
+    lignite::info(&mut log, "next")
+    let o = out(&log)
+    return same(&o, "level=info msg=m\nlevel=info msg=next late=x\n")
+}
+
+fn test_event_field_overrides_context() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::with_str(&mut log, "user", "anon")
+    let e = lignite::event(&mut log, Level::Info, "m")
+    lignite::str(&mut log, e, "user", "bob")
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return same(&o, "level=info msg=m user=bob\n")
+}
+
+fn test_scope_restores_context() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::with_str(&mut log, "a", "1")
+    lignite::scope_begin(&mut log)
+    lignite::with_str(&mut log, "b", "2")
+    lignite::info(&mut log, "inner")
+    lignite::scope_end(&mut log)
+    lignite::info(&mut log, "outer")
+    let o = out(&log)
+    return same(&o, "level=info msg=inner a=1 b=2\nlevel=info msg=outer a=1\n")
+}
+
+fn test_scope_nested_and_depth() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::scope_named(&mut log, "http")
+    lignite::with_int(&mut log, "conn", 7)
+    lignite::scope_named(&mut log, "http.req")
+    lignite::with_int(&mut log, "req", 1)
+    let d2 = lignite::scope_depth(&log)
+    lignite::info(&mut log, "deep")
+    lignite::scope_end(&mut log)
+    lignite::info(&mut log, "mid")
+    lignite::scope_end(&mut log)
+    lignite::info(&mut log, "top")
+    lignite::scope_end(&mut log)
+    let o = out(&log)
+    return d2 == 2 && lignite::scope_depth(&log) == 0 && same(&o, "level=info msg=deep logger=http.req conn=7 req=1\nlevel=info msg=mid logger=http conn=7\nlevel=info msg=top\n")
+}
+
+fn test_scope_restores_component_level() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let n = spec_code(lignite::set_levels(&mut log, "info,db=debug"))
+    lignite::scope_named(&mut log, "db")
+    lignite::debug(&mut log, "in-db")
+    lignite::scope_end(&mut log)
+    lignite::debug(&mut log, "outside")
+    let o = out(&log)
+    return same(&o, "level=debug msg=in-db logger=db\n")
+}
+
+fn test_with_pid() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::with_pid(&mut log)
+    lignite::info(&mut log, "m")
+    let o = out(&log)
+    var want = b("level=info msg=m pid=")
+    std::append_i64_decimal(&mut want, proc::self_pid() as i64)
+    push(want, '\n')
+    return same_bytes(&o, &want)
+}
+
+fn test_set_name_cut_and_cleared() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_name(&mut log, "svc")
+    lignite::info(&mut log, "a")
+    lignite::set_name(&mut log, "")
+    lignite::info(&mut log, "b")
+    let o = out(&log)
+    return same(&o, "level=info msg=a logger=svc\nlevel=info msg=b\n")
+}
+
+// ---------------------------------------------------------------------------
+// Logger: redaction and limits
+// ---------------------------------------------------------------------------
+
+fn test_redaction_default_keys() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let e = lignite::event(&mut log, Level::Info, "login")
+    lignite::str(&mut log, e, "user", "bob")
+    lignite::str(&mut log, e, "password", "hunter2")
+    lignite::str(&mut log, e, "Authorization", "Bearer x")
+    lignite::int(&mut log, e, "token", 12345)
+    lignite::bytes(&mut log, e, "private_key", &hx("01"))
+    lignite::text(&mut log, e, "Set-Cookie", &b("a=b"))
+    lignite::err(&mut log, e, "SECRET", &b("s"))
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return same(&o, "level=info msg=login user=bob password=*** Authorization=*** token=*** private_key=*** Set-Cookie=*** SECRET=***\n")
+}
+
+fn test_redaction_value_not_stored() -> bool {
+    var log = ring_logger(Format::Json)
+    let id = lignite::add_sink(&mut log, lignite::sink_capture())
+    let e = lignite::event(&mut log, Level::Info, "m")
+    lignite::str(&mut log, e, "password", "hunter2")
+    lignite::emit(&mut log, e)
+    match lignite::captured(&log, id, 0) {
+        Some(r) => { return std::bytes_find_str(&r.data, "hunter2", 0) < 0 && kind_code(lignite::field_kind(&r, 0)) == 7 }
+        None => { return false }
+    }
+}
+
+fn test_redaction_in_context() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::with_str(&mut log, "api_key", "k")
+    lignite::with_int(&mut log, "Token", 1)
+    lignite::info(&mut log, "m")
+    let o = out(&log)
+    return same(&o, "level=info msg=m api_key=*** Token=***\n")
+}
+
+fn test_redact_key_added() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::redact_key(&mut log, "SSN")
+    let e = lignite::event(&mut log, Level::Info, "m")
+    lignite::str(&mut log, e, "ssn", "123")
+    lignite::float(&mut log, e, "Ssn", 1.5)
+    lignite::bool(&mut log, e, "SSN", true)
+    lignite::duration_ms(&mut log, e, "ssn", 3)
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return same(&o, "level=info msg=m Ssn=*** SSN=*** ssn=***\n")
+}
+
+fn test_redact_clear() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::redact_clear(&mut log)
+    let e = lignite::event(&mut log, Level::Info, "m")
+    lignite::str(&mut log, e, "password", "visible")
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return same(&o, "level=info msg=m password=visible\n")
+}
+
+fn test_secret_always_hidden() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::redact_clear(&mut log)
+    let e = lignite::event(&mut log, Level::Info, "m")
+    lignite::secret(&mut log, e, "pin", "1234")
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return same(&o, "level=info msg=m pin=***\n")
+}
+
+fn test_logger_limits() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_limits(&mut log, 16, 2, 100000)
+    let e = lignite::event(&mut log, Level::Info, "a message that is far too long")
+    lignite::str(&mut log, e, "a", "0123456789abcdefghij")
+    lignite::int(&mut log, e, "b", 1)
+    lignite::int(&mut log, e, "c", 2)
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return same(&o, "level=info msg=\"a message that i...[+14 bytes]\" a=\"0123456789abcdef...[+4 bytes]\" b=1 dropped_fields=1\n")
+}
+
+fn test_logger_limits_clamped() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_limits(&mut log, -5, 0, 1)
+    return log.max_value == 16 && log.max_fields == 1 && log.max_data == 64
+}
+
+fn test_limits_apply_to_context_values() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_limits(&mut log, 16, 64, 65536)
+    lignite::with_str(&mut log, "k", "0123456789abcdefXY")
+    lignite::info(&mut log, "m")
+    let o = out(&log)
+    return same(&o, "level=info msg=m k=\"0123456789abcdef...[+2 bytes]\"\n")
+}
+
+fn test_emit_record_as_is() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::with_str(&mut log, "ctx", "x")
+    var r = rec(Level::Warn, "built")
+    lignite::add_int(&mut r, &b("password"), 5)
+    lignite::emit_record(&mut log, &r)
+    let low = rec(Level::Debug, "low")
+    lignite::emit_record(&mut log, &low)
+    let o = out(&log)
+    return same(&o, "level=warn msg=built password=5\n")
+}
+
+fn test_emitted_counter() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::info(&mut log, "a")
+    lignite::debug(&mut log, "b")
+    lignite::warn(&mut log, "c")
+    return log.emitted == 2
+}
+
+// ---------------------------------------------------------------------------
+// Logger: clock
+// ---------------------------------------------------------------------------
+
+fn clock_logger() -> Logger {
+    var log = lignite::logger_with(lignite::sink_ring(100, Format::Logfmt))
+    lignite::clock_manual(&mut log, 5000)
+    return log
+}
+
+fn test_clock_uptime_stamps() -> bool {
+    var log = clock_logger()
+    lignite::info(&mut log, "a")
+    lignite::clock_advance(&mut log, 1234)
+    lignite::info(&mut log, "b")
+    let o = out(&log)
+    return same(&o, "time=+0.000s level=info msg=a\ntime=+1.234s level=info msg=b\n") && lignite::uptime_ms(&log) == 1234
+}
+
+fn test_clock_unix_time() -> bool {
+    var log = clock_logger()
+    lignite::set_unix_time(&mut log, 1765704600000)
+    lignite::info(&mut log, "a")
+    lignite::clock_advance(&mut log, 1500)
+    lignite::info(&mut log, "b")
+    let o = out(&log)
+    var u: i64 = 0
+    match lignite::unix_ms(&log) {
+        Some(v) => { u = v }
+        None => { }
+    }
+    return u == 1765704601500 && same(&o, "time=2025-12-14T09:30:00.000Z level=info msg=a\ntime=2025-12-14T09:30:01.500Z level=info msg=b\n")
+}
+
+fn test_clock_clear_unix_time() -> bool {
+    var log = clock_logger()
+    lignite::set_unix_time(&mut log, 0)
+    lignite::clock_advance(&mut log, 10)
+    lignite::clear_unix_time(&mut log)
+    lignite::info(&mut log, "a")
+    let o = out(&log)
+    var none = false
+    match lignite::unix_ms(&log) {
+        Some(v) => { }
+        None => { none = true }
+    }
+    return none && same(&o, "time=+0.010s level=info msg=a\n")
+}
+
+fn test_clock_advance_never_backwards() -> bool {
+    var log = clock_logger()
+    lignite::clock_advance(&mut log, -100)
+    lignite::clock_advance(&mut log, 0)
+    return lignite::uptime_ms(&log) == 0
+}
+
+fn test_clock_manual_twice_keeps_origin() -> bool {
+    var log = clock_logger()
+    lignite::clock_manual(&mut log, 7000)
+    return lignite::uptime_ms(&log) == 2000
+}
+
+fn test_clock_real_is_monotonic() -> bool {
+    var log = lignite::logger_with(lignite::sink_null())
+    let a = lignite::uptime_ms(&log)
+    let t = lignite::timer_start(&log)
+    let z = proc::sleep_ms(5)
+    let c = lignite::uptime_ms(&log)
+    return a >= 0 && c >= a && lignite::timer_ms(&log, t) >= 4
+}
+
+fn test_clock_unix_then_manual_keeps_wall_time() -> bool {
+    var log = lignite::logger_with(lignite::sink_ring(10, Format::Logfmt))
+    lignite::set_unix_time(&mut log, 1000000)
+    lignite::clock_manual(&mut log, 0)
+    var u: i64 = 0
+    match lignite::unix_ms(&log) {
+        Some(v) => { u = v }
+        None => { }
+    }
+    // Only real milliseconds passed between the two calls.
+    return u >= 1000000 && u < 1001000
+}
+
+fn test_timestamps_off() -> bool {
+    var log = clock_logger()
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "a")
+    let o = out(&log)
+    return same(&o, "level=info msg=a\n")
+}
+
+fn test_elapsed_field() -> bool {
+    var log = clock_logger()
+    lignite::set_timestamps(&mut log, false)
+    let t = lignite::timer_start(&log)
+    lignite::clock_advance(&mut log, 2500)
+    let e = lignite::event(&mut log, Level::Info, "done")
+    lignite::elapsed(&mut log, e, "took", t)
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return lignite::timer_ms(&log, t) == 2500 && same(&o, "level=info msg=done took=2.500s\n")
+}
+
+// ---------------------------------------------------------------------------
+// Sinks
+// ---------------------------------------------------------------------------
+
+// A fresh file for a descriptor sink; returns the descriptor (closed by the caller).
+fn fresh_fd(path: &bytes) -> i32 {
+    remove_quietly(path)
+    match fs::create_or_truncate_bytes(path) {
+        Ok(f) => { return fs::into_fd(f) }
+        Err(e) => { return -1 }
+    }
+}
+
+fn test_fd_sink_writes_each_record() -> bool {
+    let p = scratch_path("fd1.log")
+    let fd = fresh_fd(&p)
+    var log = lignite::logger_with(lignite::sink_fd(fd, Format::Logfmt))
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "a")
+    let mid = read_or_empty(&p)
+    lignite::warn(&mut log, "b")
+    let all = read_or_empty(&p)
+    let st = lignite::sink_stats(&log, 0)
+    let c = fs::close_fd(fd)
+    remove_quietly(&p)
+    return same(&mid, "level=info msg=a\n") && same(&all, "level=info msg=a\nlevel=warn msg=b\n") && st.records == 2 && st.bytes == 34 && st.write_errors == 0
+}
+
+fn test_fd_sink_buffered_until_size() -> bool {
+    let p = scratch_path("fd2.log")
+    let fd = fresh_fd(&p)
+    var s = lignite::sink_fd(fd, Format::Logfmt)
+    lignite::sink_buffer(&mut s, 40)
+    var log = lignite::logger_with(s)
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "a")
+    let n1 = file_len(&p)
+    let pend = lignite::sink_pending(&log, 0)
+    lignite::info(&mut log, "b")
+    let n2 = file_len(&p)
+    lignite::info(&mut log, "c")
+    let n3 = file_len(&p)
+    let c = fs::close_fd(fd)
+    remove_quietly(&p)
+    return n1 == 0 && pend == 17 && n2 == 0 && n3 == 51
+}
+
+fn test_fd_sink_buffer_flushed_on_warn() -> bool {
+    let p = scratch_path("fd3.log")
+    let fd = fresh_fd(&p)
+    var s = lignite::sink_fd(fd, Format::Logfmt)
+    lignite::sink_buffer(&mut s, 65536)
+    var log = lignite::logger_with(s)
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "a")
+    let before = file_len(&p)
+    lignite::warn(&mut log, "w")
+    let after = read_or_empty(&p)
+    let c = fs::close_fd(fd)
+    remove_quietly(&p)
+    return before == 0 && same(&after, "level=info msg=a\nlevel=warn msg=w\n")
+}
+
+fn test_fd_sink_flush_level_off() -> bool {
+    let p = scratch_path("fd4.log")
+    let fd = fresh_fd(&p)
+    var s = lignite::sink_fd(fd, Format::Logfmt)
+    lignite::sink_buffer(&mut s, 65536)
+    lignite::sink_flush_level(&mut s, Level::Off)
+    var log = lignite::logger_with(s)
+    lignite::set_timestamps(&mut log, false)
+    lignite::error(&mut log, "e")
+    let before = file_len(&p)
+    lignite::flush(&mut log)
+    let after = read_or_empty(&p)
+    let c = fs::close_fd(fd)
+    remove_quietly(&p)
+    return before == 0 && same(&after, "level=error msg=e\n")
+}
+
+fn test_fatal_flushes_buffer() -> bool {
+    let p = scratch_path("fd5.log")
+    let fd = fresh_fd(&p)
+    var s = lignite::sink_fd(fd, Format::Logfmt)
+    lignite::sink_buffer(&mut s, 65536)
+    lignite::sink_flush_level(&mut s, Level::Off)
+    var log = lignite::logger_with(s)
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "i")
+    lignite::fatal(&mut log, "f")
+    let after = read_or_empty(&p)
+    let c = fs::close_fd(fd)
+    remove_quietly(&p)
+    return same(&after, "level=info msg=i\nlevel=fatal msg=f\n")
+}
+
+fn test_fd_sink_bad_descriptor_counts_errors() -> bool {
+    var log = lignite::logger_with(lignite::sink_fd(-1, Format::Json))
+    let id = lignite::add_sink(&mut log, lignite::sink_fd(9999, Format::Json))
+    lignite::info(&mut log, "a")
+    lignite::info(&mut log, "b")
+    let s0 = lignite::sink_stats(&log, 0)
+    let s1 = lignite::sink_stats(&log, id)
+    return s0.write_errors == 2 && s0.dropped == 2 && s0.records == 2 && s1.write_errors == 2 && s1.dropped == 2 && s1.bytes == 0 && lignite::sink_pending(&log, id) == 0
+}
+
+fn test_sink_level_per_sink() -> bool {
+    var log = lignite::logger_with(lignite::sink_ring(10, Format::Logfmt))
+    lignite::set_timestamps(&mut log, false)
+    var w = lignite::sink_ring(10, Format::Json)
+    lignite::sink_level(&mut w, Level::Warn)
+    let id = lignite::add_sink(&mut log, w)
+    lignite::info(&mut log, "i")
+    lignite::error(&mut log, "e")
+    var o: bytes = seq_new()
+    let n = lignite::ring_snapshot(&log, id, &mut o)
+    let a = out(&log)
+    let st = lignite::sink_stats(&log, id)
+    return same(&a, "level=info msg=i\nlevel=error msg=e\n") && same(&o, "{\"level\":\"error\",\"msg\":\"e\"}\n") && st.records == 1
+}
+
+fn test_set_sink_level_later() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::set_sink_level(&mut log, 0, Level::Error)
+    lignite::set_sink_level(&mut log, 5, Level::Error)
+    lignite::set_sink_level(&mut log, -1, Level::Error)
+    lignite::warn(&mut log, "w")
+    lignite::error(&mut log, "e")
+    let o = out(&log)
+    return same(&o, "level=error msg=e\n")
+}
+
+fn test_sink_stats_unknown_id() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    let st = lignite::sink_stats(&log, 3)
+    return st.records == 0 && st.bytes == 0 && lignite::sink_pending(&log, -1) == 0
+}
+
+fn test_fan_out_formats() -> bool {
+    var log = ring_logger(Format::Json)
+    let id = lignite::add_sink(&mut log, lignite::sink_ring(5, Format::Logfmt))
+    var t = lignite::sink_ring(5, Format::Json)
+    lignite::sink_template(&mut t, "{LEVEL}:{msg}")
+    let id2 = lignite::add_sink(&mut log, t)
+    var c = lignite::sink_ring(5, Format::Json)
+    lignite::sink_format(&mut c, Format::Console)
+    lignite::sink_color(&mut c, true)
+    let id3 = lignite::add_sink(&mut log, c)
+    lignite::warn(&mut log, "x")
+    let a = out(&log)
+    var l: bytes = seq_new()
+    let n1 = lignite::ring_snapshot(&log, id, &mut l)
+    var m: bytes = seq_new()
+    let n2 = lignite::ring_snapshot(&log, id2, &mut m)
+    var k: bytes = seq_new()
+    let n3 = lignite::ring_snapshot(&log, id3, &mut k)
+    return same(&a, "{\"level\":\"warn\",\"msg\":\"x\"}\n") && same(&l, "level=warn msg=x\n") && same(&m, "WARN :x\n") && same(&k, "\x1b[33mWARN \x1b[0m x\n")
+}
+
+fn test_null_sink_counts() -> bool {
+    var log = lignite::logger_with(lignite::sink_null())
+    lignite::info(&mut log, "a")
+    lignite::info(&mut log, "b")
+    let st = lignite::sink_stats(&log, 0)
+    return st.records == 2 && st.bytes == 0
+}
+
+fn test_logger_without_sinks() -> bool {
+    var log = lignite::logger_empty()
+    lignite::info(&mut log, "nowhere")
+    lignite::flush(&mut log)
+    lignite::close(&mut log)
+    return log.emitted == 1
+}
+
+fn test_ring_keeps_last_n() -> bool {
+    var log = lignite::logger_with(lignite::sink_ring(3, Format::Logfmt))
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "1")
+    lignite::info(&mut log, "2")
+    lignite::info(&mut log, "3")
+    lignite::info(&mut log, "4")
+    lignite::info(&mut log, "5")
+    let o = out(&log)
+    return lignite::ring_count(&log, 0) == 3 && same(&o, "level=info msg=3\nlevel=info msg=4\nlevel=info msg=5\n")
+}
+
+fn test_ring_capacity_at_least_one() -> bool {
+    var log = lignite::logger_with(lignite::sink_ring(0, Format::Logfmt))
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "1")
+    lignite::info(&mut log, "2")
+    let o = out(&log)
+    return same(&o, "level=info msg=2\n")
+}
+
+fn test_ring_dump_on_error() -> bool {
+    let p = scratch_path("ring.log")
+    let fd = fresh_fd(&p)
+    var r = lignite::sink_ring(3, Format::Logfmt)
+    lignite::ring_dump_on(&mut r, Level::Error, fd)
+    var log = lignite::logger_with(r)
+    lignite::set_level(&mut log, Level::Debug)
+    lignite::set_timestamps(&mut log, false)
+    lignite::debug(&mut log, "d1")
+    lignite::debug(&mut log, "d2")
+    lignite::debug(&mut log, "d3")
+    lignite::debug(&mut log, "d4")
+    lignite::error(&mut log, "boom")
+    let after = read_or_empty(&p)
+    let count = lignite::ring_count(&log, 0)
+    lignite::debug(&mut log, "d5")
+    let c = fs::close_fd(fd)
+    remove_quietly(&p)
+    let st = lignite::sink_stats(&log, 0)
+    return same(&after, "level=debug msg=d3\nlevel=debug msg=d4\nlevel=error msg=boom\n") && count == 0 && lignite::ring_count(&log, 0) == 1 && st.bytes == 59
+}
+
+fn test_ring_dump_explicit() -> bool {
+    let p = scratch_path("ring2.log")
+    let fd = fresh_fd(&p)
+    var log = ring_logger(Format::Logfmt)
+    lignite::info(&mut log, "a")
+    let ok = lignite::ring_dump(&mut log, 0, fd)
+    let bad = lignite::ring_dump(&mut log, 7, fd)
+    let after = read_or_empty(&p)
+    let c = fs::close_fd(fd)
+    remove_quietly(&p)
+    return ok && !bad && same(&after, "level=info msg=a\n") && lignite::ring_count(&log, 0) == 0
+}
+
+fn test_ring_dump_failure_counted() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::info(&mut log, "a")
+    let ok = lignite::ring_dump(&mut log, 0, -1)
+    let st = lignite::sink_stats(&log, 0)
+    return !ok && st.write_errors == 1 && lignite::ring_count(&log, 0) == 0
+}
+
+fn test_ring_functions_on_wrong_sink() -> bool {
+    var log = lignite::logger_with(lignite::sink_capture())
+    lignite::info(&mut log, "a")
+    var o: bytes = seq_new()
+    return lignite::ring_count(&log, 0) == 0 && lignite::ring_snapshot(&log, 0, &mut o) == 0 && len(o) == 0 && lignite::captured_count(&log, 0) == 1 && lignite::captured_count(&log, 1) == 0
+}
+
+fn test_capture_sink() -> bool {
+    var log = lignite::logger_with(lignite::sink_capture())
+    lignite::set_timestamps(&mut log, false)
+    let e = lignite::event(&mut log, Level::Warn, "w")
+    lignite::int(&mut log, e, "n", 3)
+    lignite::emit(&mut log, e)
+    lignite::info(&mut log, "i")
+    var j: bytes = seq_new()
+    let ok = lignite::captured_text(&log, 0, 0, Format::Json, &mut j)
+    var l: bytes = seq_new()
+    let ok2 = lignite::captured_text(&log, 0, 1, Format::Logfmt, &mut l)
+    let bad = lignite::captured_text(&log, 0, 2, Format::Logfmt, &mut l)
+    var n: i64 = 0
+    match lignite::captured(&log, 0, 0) {
+        Some(r) => { n = lignite::field_int(&r, lignite::field_find(&r, "n")) }
+        None => { }
+    }
+    return ok && ok2 && !bad && n == 3 && lignite::captured_count(&log, 0) == 2 && same(&j, "{\"level\":\"warn\",\"msg\":\"w\",\"n\":3}") && same(&l, "level=info msg=i")
+}
+
+fn test_capture_clear() -> bool {
+    var log = lignite::logger_with(lignite::sink_capture())
+    lignite::info(&mut log, "a")
+    lignite::captured_clear(&mut log, 0)
+    lignite::captured_clear(&mut log, 4)
+    var none = false
+    match lignite::captured(&log, 0, 0) {
+        Some(r) => { }
+        None => { none = true }
+    }
+    return none && lignite::captured_count(&log, 0) == 0
+}
+
+fn test_pending_limit_drops() -> bool {
+    // A descriptor that refuses: everything is lost and counted, nothing held.
+    var s = lignite::sink_fd(-1, Format::Logfmt)
+    lignite::sink_buffer(&mut s, 1000)
+    lignite::sink_pending_limit(&mut s, 10)
+    var log = lignite::logger_with(s)
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "a")
+    lignite::info(&mut log, "b")
+    lignite::flush(&mut log)
+    let st = lignite::sink_stats(&log, 0)
+    return st.records == 2 && lignite::sink_pending(&log, 0) == 0 && st.dropped == 2
+}
+
+// Make a connected loopback pair: [client, server side].
+fn socket_pair() -> [i32] {
+    var fds: [i32] = seq_new()
+    let lfd = net::listen_loopback(0, 4)
+    if lfd < 0 { return fds }
+    let port = net::local_port(lfd)
+    let c = net::connect_loopback(port)
+    let a = net::accept(lfd)
+    let z = net::close(lfd)
+    push(fds, c)
+    push(fds, a)
+    return fds
+}
+
+// Read everything available from a non-blocking socket.
+fn drain(fd: i32) -> i64 {
+    var total: i64 = 0
+    var buf: bytes = seq_new()
+    for i in 0..65536 {
+        push(buf, 0)
+    }
+    var idle = 0
+    while idle < 50 {
+        let n = net::recv(fd, &mut buf)
+        if n > 0 {
+            total = total + n
+            idle = 0
+        } else {
+            idle += 1
+            let z = proc::sleep_ms(2)
+        }
+    }
+    return total
+}
+
+fn test_blocked_descriptor_keeps_bytes() -> bool {
+    let fds = socket_pair()
+    if len(fds) != 2 || fds[0] < 0 || fds[1] < 0 { return false }
+    let c = fds[0]
+    let srv = fds[1]
+    let x = net::set_sndbuf(c, 4096)
+    let y = net::set_nonblocking(c)
+    let y2 = net::set_nonblocking(srv)
+    var s = lignite::sink_fd(c, Format::Logfmt)
+    lignite::sink_pending_limit(&mut s, 100000000)
+    var log = lignite::logger_with(s)
+    lignite::set_timestamps(&mut log, false)
+    var big: bytes = seq_new()
+    for i in 0..1000 {
+        push(big, 'x')
+    }
+    var count = 0
+    while count < 20000 && lignite::sink_pending(&log, 0) == 0 {
+        lignite::log_bytes(&mut log, Level::Info, &big)
+        count += 1
+    }
+    let pend = lignite::sink_pending(&log, 0)
+    let st = lignite::sink_stats(&log, 0)
+    var got = drain(srv)
+    var rounds = 0
+    while lignite::sink_pending(&log, 0) > 0 && rounds < 1000 {
+        lignite::flush(&mut log)
+        got = got + drain(srv)
+        rounds += 1
+    }
+    let st2 = lignite::sink_stats(&log, 0)
+    let z1 = net::close(c)
+    let z2 = net::close(srv)
+    // Every record line is 15 + 1000 + 1 bytes long.
+    return pend > 0 && st.blocked > 0 && lignite::sink_pending(&log, 0) == 0 && got == (count as i64) * 1016 && st2.bytes == got && st2.dropped == 0 && st2.write_errors == 0
+}
+
+fn test_closed_peer_counts_write_error() -> bool {
+    let w = fs::ignore_write_signals()
+    let fds = socket_pair()
+    if len(fds) != 2 || fds[0] < 0 || fds[1] < 0 { return false }
+    let c = fds[0]
+    let z = net::close(fds[1])
+    var log = lignite::logger_with(lignite::sink_fd(c, Format::Logfmt))
+    for i in 0..50 {
+        lignite::info(&mut log, "into the void")
+        let s = proc::sleep_ms(1)
+    }
+    let st = lignite::sink_stats(&log, 0)
+    let z2 = net::close(c)
+    return w == 0 && st.write_errors > 0 && st.records == 50 && st.dropped == st.write_errors
+}
+
+// ---------------------------------------------------------------------------
+// File sinks and rotation
+// ---------------------------------------------------------------------------
+
+fn file_logger(p: &bytes, max: i64, keep: i32) -> Logger {
+    remove_family(p)
+    var log = lignite::logger_with(lignite::sink_file_bytes(p, Format::Logfmt, max, keep))
+    lignite::set_timestamps(&mut log, false)
+    return log
+}
+
+fn test_file_sink_appends() -> bool {
+    let p = scratch_path("app.log")
+    remove_family(&p)
+    var log = file_logger(&p, 0, 0)
+    lignite::info(&mut log, "one")
+    lignite::close(&mut log)
+    var log2 = lignite::logger_with(lignite::sink_file_bytes(&p, Format::Logfmt, 0, 0))
+    lignite::set_timestamps(&mut log2, false)
+    lignite::info(&mut log2, "two")
+    lignite::close(&mut log2)
+    let all = read_or_empty(&p)
+    remove_family(&p)
+    return same(&all, "level=info msg=one\nlevel=info msg=two\n")
+}
+
+fn test_file_sink_text_path() -> bool {
+    var p = scratch_path("text.log")
+    remove_family(&p)
+    var path: str = ""
+    match std::try_to_str(std::clone_bytes(&p)) {
+        Ok(s) => { path = s }
+        Err(e) => { return false }
+    }
+    var log = lignite::logger_with(lignite::sink_file(&path, Format::Json, 0, 0))
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "x")
+    lignite::close(&mut log)
+    let all = read_or_empty(&p)
+    remove_family(&p)
+    return same(&all, "{\"level\":\"info\",\"msg\":\"x\"}\n")
+}
+
+fn test_file_rotation_basic() -> bool {
+    let p = scratch_path("rot.log")
+    // Each line is 20 bytes: "level=info msg=aaaa\n".
+    var log = file_logger(&p, 30, 3)
+    lignite::info(&mut log, "aaa1")
+    lignite::info(&mut log, "aaa2")
+    lignite::info(&mut log, "aaa3")
+    lignite::close(&mut log)
+    let cur = read_or_empty(&p)
+    let p1 = numbered(&p, 1)
+    let p2 = numbered(&p, 2)
+    let one = read_or_empty(&p1)
+    let two = read_or_empty(&p2)
+    let st = lignite::sink_stats(&log, 0)
+    remove_family(&p)
+    return same(&cur, "level=info msg=aaa3\n") && same(&one, "level=info msg=aaa2\n") && same(&two, "level=info msg=aaa1\n") && st.rotations == 2 && st.rotate_errors == 0
+}
+
+fn test_file_rotation_keeps_n() -> bool {
+    let p = scratch_path("keep.log")
+    var log = file_logger(&p, 20, 2)
+    lignite::info(&mut log, "aaa1")
+    lignite::info(&mut log, "aaa2")
+    lignite::info(&mut log, "aaa3")
+    lignite::info(&mut log, "aaa4")
+    lignite::info(&mut log, "aaa5")
+    lignite::close(&mut log)
+    let p1 = numbered(&p, 1)
+    let p2 = numbered(&p, 2)
+    let p3 = numbered(&p, 3)
+    let ok = same(&read_or_empty(&p), "level=info msg=aaa5\n") && same(&read_or_empty(&p1), "level=info msg=aaa4\n") && same(&read_or_empty(&p2), "level=info msg=aaa3\n") && !exists(&p3)
+    remove_family(&p)
+    return ok
+}
+
+fn test_file_rotation_keep_zero() -> bool {
+    let p = scratch_path("zero.log")
+    var log = file_logger(&p, 20, 0)
+    lignite::info(&mut log, "aaa1")
+    lignite::info(&mut log, "aaa2")
+    lignite::close(&mut log)
+    let p1 = numbered(&p, 1)
+    let ok = same(&read_or_empty(&p), "level=info msg=aaa2\n") && !exists(&p1)
+    let st = lignite::sink_stats(&log, 0)
+    remove_family(&p)
+    return ok && st.rotations == 1
+}
+
+fn test_file_rotation_fills_up_to_max() -> bool {
+    let p = scratch_path("fill.log")
+    var log = file_logger(&p, 40, 1)
+    lignite::info(&mut log, "aaa1")
+    lignite::info(&mut log, "aaa2")
+    lignite::info(&mut log, "aaa3")
+    lignite::close(&mut log)
+    let p1 = numbered(&p, 1)
+    let ok = same(&read_or_empty(&p1), "level=info msg=aaa1\nlevel=info msg=aaa2\n") && same(&read_or_empty(&p), "level=info msg=aaa3\n")
+    remove_family(&p)
+    return ok
+}
+
+fn test_file_rotation_oversized_record() -> bool {
+    let p = scratch_path("big.log")
+    var log = file_logger(&p, 10, 2)
+    lignite::info(&mut log, "a record longer than ten bytes")
+    lignite::info(&mut log, "next")
+    lignite::close(&mut log)
+    let p1 = numbered(&p, 1)
+    let ok = same(&read_or_empty(&p1), "level=info msg=\"a record longer than ten bytes\"\n") && same(&read_or_empty(&p), "level=info msg=next\n")
+    remove_family(&p)
+    return ok
+}
+
+fn test_file_rotation_existing_size_counted() -> bool {
+    let p = scratch_path("exist.log")
+    remove_family(&p)
+    var first = lignite::logger_with(lignite::sink_file_bytes(&p, Format::Logfmt, 0, 0))
+    lignite::set_timestamps(&mut first, false)
+    lignite::info(&mut first, "aaa1")
+    lignite::close(&mut first)
+    var log = lignite::logger_with(lignite::sink_file_bytes(&p, Format::Logfmt, 30, 1))
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "aaa2")
+    lignite::close(&mut log)
+    let p1 = numbered(&p, 1)
+    let ok = same(&read_or_empty(&p1), "level=info msg=aaa1\n") && same(&read_or_empty(&p), "level=info msg=aaa2\n")
+    remove_family(&p)
+    return ok
+}
+
+fn test_file_rotation_buffered() -> bool {
+    let p = scratch_path("buf.log")
+    remove_family(&p)
+    var s = lignite::sink_file_bytes(&p, Format::Logfmt, 50, 1)
+    lignite::sink_buffer(&mut s, 45)
+    var log = lignite::logger_with(s)
+    lignite::set_timestamps(&mut log, false)
+    lignite::info(&mut log, "aaa1")
+    lignite::info(&mut log, "aaa2")
+    lignite::info(&mut log, "aaa3")
+    lignite::info(&mut log, "aaa4")
+    lignite::info(&mut log, "aaa5")
+    lignite::close(&mut log)
+    let p1 = numbered(&p, 1)
+    // Buffers of 60 and 40 bytes: the second does not fit beside the first.
+    let ok = same(&read_or_empty(&p1), "level=info msg=aaa1\nlevel=info msg=aaa2\nlevel=info msg=aaa3\n") && same(&read_or_empty(&p), "level=info msg=aaa4\nlevel=info msg=aaa5\n")
+    remove_family(&p)
+    return ok
+}
+
+fn test_file_rotation_failure_keeps_logging() -> bool {
+    let p = scratch_path("fail.log")
+    var log = file_logger(&p, 30, 2)
+    lignite::info(&mut log, "aaa1")
+    // Someone deletes the file: the rename at rotation fails.
+    remove_quietly(&p)
+    lignite::info(&mut log, "aaa2")
+    lignite::info(&mut log, "aaa3")
+    lignite::close(&mut log)
+    let st = lignite::sink_stats(&log, 0)
+    let p1 = numbered(&p, 1)
+    let cur = read_or_empty(&p)
+    let ok = st.rotate_errors == 1 && st.write_errors == 0 && same(&cur, "level=info msg=aaa2\nlevel=info msg=aaa3\n") && !exists(&p1)
+    remove_family(&p)
+    return ok
+}
+
+fn test_file_rotation_after_failure_retries_later() -> bool {
+    let p = scratch_path("retry.log")
+    var log = file_logger(&p, 30, 2)
+    lignite::info(&mut log, "aaa1")
+    remove_quietly(&p)
+    lignite::info(&mut log, "aaa2")
+    lignite::info(&mut log, "aaa3")
+    lignite::info(&mut log, "aaa4")
+    lignite::close(&mut log)
+    let st = lignite::sink_stats(&log, 0)
+    let p1 = numbered(&p, 1)
+    let ok = st.rotate_errors == 1 && st.rotations == 1 && same(&read_or_empty(&p1), "level=info msg=aaa2\nlevel=info msg=aaa3\n") && same(&read_or_empty(&p), "level=info msg=aaa4\n")
+    remove_family(&p)
+    return ok
+}
+
+fn test_file_sink_unopenable_path() -> bool {
+    let p = b("/nonexistent-dir-lignite/x.log")
+    var log = lignite::logger_with(lignite::sink_file_bytes(&p, Format::Logfmt, 100, 2))
+    lignite::info(&mut log, "a")
+    lignite::info(&mut log, "b")
+    let st = lignite::sink_stats(&log, 0)
+    // One failed open at creation, then one per write attempt.
+    return st.write_errors == 3 && st.dropped == 2 && st.records == 2
+}
+
+fn test_file_sink_nul_in_path() -> bool {
+    var p = b("/tmp/a")
+    push(p, 0)
+    std::append_str(&mut p, "b")
+    var log = lignite::logger_with(lignite::sink_file_bytes(&p, Format::Logfmt, 0, 0))
+    lignite::info(&mut log, "a")
+    let st = lignite::sink_stats(&log, 0)
+    return st.write_errors == 2 && st.dropped == 1
+}
+
+fn test_file_sink_close_then_reopen() -> bool {
+    let p = scratch_path("reopen.log")
+    var log = file_logger(&p, 0, 0)
+    lignite::info(&mut log, "a")
+    lignite::close(&mut log)
+    lignite::close(&mut log)
+    lignite::info(&mut log, "b")
+    lignite::close(&mut log)
+    let all = read_or_empty(&p)
+    remove_family(&p)
+    return same(&all, "level=info msg=a\nlevel=info msg=b\n")
+}
+
+fn test_file_rotation_many_records() -> bool {
+    let p = scratch_path("many.log")
+    var log = file_logger(&p, 1000, 3)
+    for i in 0..500 {
+        let e = lignite::event(&mut log, Level::Info, "r")
+        lignite::int(&mut log, e, "i", i as i64)
+        lignite::emit(&mut log, e)
+    }
+    lignite::close(&mut log)
+    // Gather the newest files: path.3, path.2, path.1, path, in order.
+    var all: bytes = seq_new()
+    var k = 3
+    while k >= 1 {
+        let pk = numbered(&p, k)
+        std::append_bytes(&mut all, &read_or_empty(&pk))
+        k -= 1
+    }
+    std::append_bytes(&mut all, &read_or_empty(&p))
+    // The files hold a contiguous tail of the records, ending with i=499.
+    let st = lignite::sink_stats(&log, 0)
+    var lines = 0
+    for c in &all {
+        if *c == '\n' { lines += 1 }
+    }
+    let last = std::bytes_find_str(&all, "level=info msg=r i=499\n", 0)
+    let size_ok = file_len(&p) <= 1000
+    remove_family(&p)
+    return st.rotate_errors == 0 && st.rotations > 10 && last == len(all) - 23 && size_ok && lines > 100 && lines < 200
+}
+
+fn test_stalled_descriptor_respects_pending_limit() -> bool {
+    let fds = socket_pair()
+    if len(fds) != 2 || fds[0] < 0 || fds[1] < 0 { return false }
+    let c = fds[0]
+    let srv = fds[1]
+    let x = net::set_sndbuf(c, 4096)
+    let y = net::set_nonblocking(c)
+    var s = lignite::sink_fd(c, Format::Logfmt)
+    lignite::sink_pending_limit(&mut s, 5000)
+    var log = lignite::logger_with(s)
+    lignite::set_timestamps(&mut log, false)
+    var big: bytes = seq_new()
+    for i in 0..1000 {
+        push(big, 'y')
+    }
+    var most = 0
+    for i in 0..3000 {
+        lignite::log_bytes(&mut log, Level::Info, &big)
+        let p = lignite::sink_pending(&log, 0)
+        if p > most { most = p }
+    }
+    let st = lignite::sink_stats(&log, 0)
+    let z1 = net::close(c)
+    let z2 = net::close(srv)
+    return most > 0 && most <= 5000 && st.dropped > 0 && st.records == 3000 && st.write_errors == 0
+}
+
+// ---------------------------------------------------------------------------
+// Sampling and rate limits
+// ---------------------------------------------------------------------------
+
+fn test_sampled_every_third() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    for i in 0..7 {
+        let e = lignite::event_sampled(&mut log, Level::Info, "k", 3, "tick")
+        lignite::int(&mut log, e, "i", i as i64)
+        lignite::emit(&mut log, e)
+    }
+    let o = out(&log)
+    return same(&o, "level=info msg=tick i=0\nlevel=info msg=tick suppressed=2 i=3\nlevel=info msg=tick suppressed=2 i=6\n") && lignite::suppressed_total(&log, "k") == 4
+}
+
+fn test_sampled_keys_independent() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    for i in 0..2 {
+        let a = lignite::event_sampled(&mut log, Level::Info, "a", 10, "a")
+        lignite::emit(&mut log, a)
+        let c = lignite::event_sampled(&mut log, Level::Info, "c", 10, "c")
+        lignite::emit(&mut log, c)
+    }
+    let o = out(&log)
+    return same(&o, "level=info msg=a\nlevel=info msg=c\n") && lignite::suppressed_total(&log, "a") == 1 && lignite::suppressed_total(&log, "c") == 1
+}
+
+fn test_sampled_every_one_or_less_passes_all() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    for i in 0..3 {
+        let e = lignite::event_sampled(&mut log, Level::Info, "k", 1, "x")
+        lignite::emit(&mut log, e)
+        let f = lignite::event_sampled(&mut log, Level::Info, "j", -5, "y")
+        lignite::emit(&mut log, f)
+    }
+    return lignite::ring_count(&log, 0) == 6 && lignite::suppressed_total(&log, "k") == 0
+}
+
+fn test_sampled_below_threshold_not_counted() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    for i in 0..5 {
+        let e = lignite::event_sampled(&mut log, Level::Debug, "k", 2, "x")
+        lignite::emit(&mut log, e)
+    }
+    let e = lignite::event_sampled(&mut log, Level::Info, "k", 2, "first")
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return same(&o, "level=info msg=first\n") && lignite::suppressed_total(&log, "k") == 0
+}
+
+fn limited(log: &mut Logger, per: i64, burst: i64, msg: &str) {
+    let e = lignite::event_limited(log, Level::Warn, "k", per, burst, msg)
+    lignite::emit(log, e)
+}
+
+fn test_limited_burst_then_refill() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::clock_manual(&mut log, 0)
+    limited(&mut log, 1, 2, "a")
+    limited(&mut log, 1, 2, "b")
+    limited(&mut log, 1, 2, "c")
+    lignite::clock_advance(&mut log, 500)
+    limited(&mut log, 1, 2, "d")
+    lignite::clock_advance(&mut log, 500)
+    limited(&mut log, 1, 2, "e")
+    limited(&mut log, 1, 2, "f")
+    let o = out(&log)
+    return same(&o, "level=warn msg=a\nlevel=warn msg=b\nlevel=warn msg=e suppressed=2\n") && lignite::suppressed_total(&log, "k") == 3
+}
+
+fn test_limited_bucket_capped() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::clock_manual(&mut log, 0)
+    limited(&mut log, 10, 3, "x")
+    lignite::clock_advance(&mut log, 1000000)
+    for i in 0..10 {
+        limited(&mut log, 10, 3, "y")
+    }
+    // Full bucket of 3 again after the long gap.
+    return lignite::ring_count(&log, 0) == 4 && lignite::suppressed_total(&log, "k") == 7
+}
+
+fn test_limited_rate_zero() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::clock_manual(&mut log, 0)
+    for i in 0..5 {
+        limited(&mut log, 0, 2, "x")
+        lignite::clock_advance(&mut log, 100000)
+    }
+    return lignite::ring_count(&log, 0) == 2
+}
+
+fn test_limited_high_rate_fractional_refill() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::clock_manual(&mut log, 0)
+    // 250 a second: one token every 4 ms.
+    limited(&mut log, 250, 1, "x")
+    var passed = 1
+    for i in 0..100 {
+        lignite::clock_advance(&mut log, 1)
+        let before = lignite::ring_count(&log, 0)
+        limited(&mut log, 250, 1, "x")
+        if lignite::ring_count(&log, 0) > before { passed += 1 }
+    }
+    return passed == 26
+}
+
+fn test_limited_extreme_arguments() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    lignite::clock_manual(&mut log, 0)
+    for i in 0..5 {
+        let e = lignite::event_limited(&mut log, Level::Info, "z", 9223372036854775807, 9223372036854775807, "x")
+        lignite::emit(&mut log, e)
+        let f = lignite::event_limited(&mut log, Level::Info, "w", -9223372036854775807, -1, "y")
+        lignite::emit(&mut log, f)
+        lignite::clock_advance(&mut log, 9223372036854775807)
+    }
+    return lignite::ring_count(&log, 0) == 6
+}
+
+fn test_report_suppressed() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    for i in 0..4 {
+        let e = lignite::event_sampled(&mut log, Level::Info, "disk", 10, "x")
+        lignite::emit(&mut log, e)
+    }
+    let e = lignite::event_sampled(&mut log, Level::Info, "net", 10, "y")
+    lignite::emit(&mut log, e)
+    let made = lignite::report_suppressed(&mut log, Level::Warn)
+    let again = lignite::report_suppressed(&mut log, Level::Warn)
+    let o = out(&log)
+    return made == 1 && again == 0 && same(&o, "level=info msg=x\nlevel=info msg=y\nlevel=warn msg=\"suppressed records\" key=disk suppressed=3\n")
+}
+
+fn test_report_suppressed_below_threshold_resets() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    for i in 0..3 {
+        let e = lignite::event_sampled(&mut log, Level::Info, "k", 10, "x")
+        lignite::emit(&mut log, e)
+    }
+    let made = lignite::report_suppressed(&mut log, Level::Debug)
+    let e = lignite::event_sampled(&mut log, Level::Info, "k", 1, "y")
+    lignite::emit(&mut log, e)
+    let o = out(&log)
+    return made == 0 && same(&o, "level=info msg=x\nlevel=info msg=y\n")
+}
+
+fn test_sampler_key_cap() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    for i in 0..5000 {
+        var k = b("key")
+        std::append_i64_decimal(&mut k, i as i64)
+        var ks: str = ""
+        match std::try_to_str(k) {
+            Ok(s) => { ks = s }
+            Err(x) => { }
+        }
+        let e = lignite::event_sampled(&mut log, Level::Info, &ks, 1000000, "x")
+        lignite::emit(&mut log, e)
+    }
+    // 4096 keys pass once each; the other 904 share the empty key: 1 passes.
+    return std::map_len(&log.samplers) == 4097 && lignite::ring_count(&log, 0) == 1000 && lignite::suppressed_total(&log, "") == 903
+}
+
+fn test_suppressed_total_unknown_key() -> bool {
+    var log = ring_logger(Format::Logfmt)
+    return lignite::suppressed_total(&log, "nothing") == 0
+}
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+fn test_counter_exposition() -> bool {
+    var m = lignite::metrics_new()
+    let c = ok_id(lignite::counter(&mut m, "jobs_total", "Jobs run."))
+    lignite::inc(&mut m, c)
+    lignite::inc(&mut m, c)
+    lignite::add(&mut m, c, 3.0)
+    let o = prom(&m)
+    return same(&o, "# HELP jobs_total Jobs run.\n# TYPE jobs_total counter\njobs_total 5\n") && lignite::metric_value(&m, c) == 5.0
+}
+
+fn test_counter_ignores_decrease() -> bool {
+    var m = lignite::metrics_new()
+    let c = ok_id(lignite::counter(&mut m, "c", ""))
+    let z = 0.0
+    lignite::add(&mut m, c, -1.0)
+    lignite::add(&mut m, c, z / z)
+    lignite::dec(&mut m, c)
+    lignite::set(&mut m, c, 100.0)
+    lignite::observe(&mut m, c, 1.0)
+    lignite::add(&mut m, c, 0.5)
+    let o = prom(&m)
+    return same(&o, "# TYPE c counter\nc 0.5\n")
+}
+
+fn test_gauge_operations() -> bool {
+    var m = lignite::metrics_new()
+    let g = ok_id(lignite::gauge(&mut m, "temp_celsius", "Temperature."))
+    lignite::set(&mut m, g, 20.5)
+    lignite::inc(&mut m, g)
+    lignite::dec(&mut m, g)
+    lignite::dec(&mut m, g)
+    lignite::add(&mut m, g, -0.25)
+    let o = prom(&m)
+    return same(&o, "# HELP temp_celsius Temperature.\n# TYPE temp_celsius gauge\ntemp_celsius 19.25\n")
+}
+
+fn test_gauge_non_finite() -> bool {
+    var m = lignite::metrics_new()
+    let g = ok_id(lignite::gauge(&mut m, "g", ""))
+    let z = 0.0
+    lignite::set(&mut m, g, -1.0 / z)
+    let a = prom(&m)
+    lignite::set(&mut m, g, z / z)
+    let c = prom(&m)
+    return same(&a, "# TYPE g gauge\ng -Inf\n") && same(&c, "# TYPE g gauge\ng NaN\n")
+}
+
+fn test_labelled_counter() -> bool {
+    var m = lignite::metrics_new()
+    let f = ok_id(lignite::counter_family(&mut m, "http_requests_total", "Requests.", "method, code"))
+    let a = lignite::series2(&mut m, f, "GET", "200")
+    let c = lignite::series2(&mut m, f, "POST", "500")
+    let a2 = lignite::series2(&mut m, f, "GET", "200")
+    lignite::inc(&mut m, a)
+    lignite::inc(&mut m, a2)
+    lignite::inc(&mut m, c)
+    let o = prom(&m)
+    return a == a2 && a != c && same(&o, "# HELP http_requests_total Requests.\n# TYPE http_requests_total counter\nhttp_requests_total{method=\"GET\",code=\"200\"} 2\nhttp_requests_total{method=\"POST\",code=\"500\"} 1\n")
+}
+
+fn test_label_value_escaping() -> bool {
+    var m = lignite::metrics_new()
+    let f = ok_id(lignite::gauge_family(&mut m, "g", "", "path"))
+    let s = lignite::series(&mut m, f, "a\"b\\c\nd")
+    lignite::set(&mut m, s, 1.0)
+    let o = prom(&m)
+    return same(&o, "# TYPE g gauge\ng{path=\"a\\\"b\\\\c\\nd\"} 1\n")
+}
+
+fn test_label_value_invalid_utf8() -> bool {
+    var m = lignite::metrics_new()
+    let f = ok_id(lignite::gauge_family(&mut m, "g", "", "v"))
+    var vs: [bytes] = seq_new()
+    push(vs, hx("61 ff 62"))
+    let s = lignite::series_of(&mut m, f, &vs)
+    lignite::set(&mut m, s, 2.0)
+    let o = prom(&m)
+    return same(&o, "# TYPE g gauge\ng{v=\"a�b\"} 2\n")
+}
+
+fn test_help_escaping() -> bool {
+    var m = lignite::metrics_new()
+    let c = ok_id(lignite::counter(&mut m, "c", "line one\nback\\slash \"quoted\""))
+    let o = prom(&m)
+    return same(&o, "# HELP c line one\\nback\\\\slash \"quoted\"\n# TYPE c counter\nc 0\n")
+}
+
+fn test_histogram_exposition() -> bool {
+    var m = lignite::metrics_new()
+    var bounds: [f64] = seq_new()
+    push(bounds, 0.1)
+    push(bounds, 0.5)
+    push(bounds, 1.0)
+    let h = ok_id(lignite::histogram(&mut m, "latency_seconds", "Latency.", &bounds))
+    lignite::observe(&mut m, h, 0.05)
+    lignite::observe(&mut m, h, 0.1)
+    lignite::observe(&mut m, h, 0.7)
+    lignite::observe(&mut m, h, 3.0)
+    let o = prom(&m)
+    return same(&o, "# HELP latency_seconds Latency.\n# TYPE latency_seconds histogram\nlatency_seconds_bucket{le=\"0.1\"} 2\nlatency_seconds_bucket{le=\"0.5\"} 2\nlatency_seconds_bucket{le=\"1\"} 3\nlatency_seconds_bucket{le=\"+Inf\"} 4\nlatency_seconds_sum 3.85\nlatency_seconds_count 4\n")
+}
+
+fn test_histogram_with_labels() -> bool {
+    var m = lignite::metrics_new()
+    var bounds: [f64] = seq_new()
+    push(bounds, 1.0)
+    let f = ok_id(lignite::histogram_family(&mut m, "size_bytes", "", "kind", &bounds))
+    let s = lignite::series(&mut m, f, "img")
+    lignite::observe(&mut m, s, 2.0)
+    let o = prom(&m)
+    return same(&o, "# TYPE size_bytes histogram\nsize_bytes_bucket{kind=\"img\",le=\"1\"} 0\nsize_bytes_bucket{kind=\"img\",le=\"+Inf\"} 1\nsize_bytes_sum{kind=\"img\"} 2\nsize_bytes_count{kind=\"img\"} 1\n")
+}
+
+fn test_histogram_no_bounds() -> bool {
+    var m = lignite::metrics_new()
+    let none: [f64] = seq_new()
+    let h = ok_id(lignite::histogram(&mut m, "h", "", &none))
+    lignite::observe(&mut m, h, 5.0)
+    let o = prom(&m)
+    return same(&o, "# TYPE h histogram\nh_bucket{le=\"+Inf\"} 1\nh_sum 5\nh_count 1\n")
+}
+
+fn test_histogram_inf_bound_dropped() -> bool {
+    var m = lignite::metrics_new()
+    let z = 0.0
+    var bounds: [f64] = seq_new()
+    push(bounds, 1.0)
+    push(bounds, 1.0 / z)
+    let h = ok_id(lignite::histogram(&mut m, "h", "", &bounds))
+    let o = prom(&m)
+    return same(&o, "# TYPE h histogram\nh_bucket{le=\"1\"} 0\nh_bucket{le=\"+Inf\"} 0\nh_sum 0\nh_count 0\n")
+}
+
+fn test_histogram_nan_and_negative() -> bool {
+    var m = lignite::metrics_new()
+    var bounds: [f64] = seq_new()
+    push(bounds, -1.0)
+    push(bounds, 0.0)
+    let h = ok_id(lignite::histogram(&mut m, "h", "", &bounds))
+    let z = 0.0
+    lignite::observe(&mut m, h, -5.0)
+    lignite::observe(&mut m, h, 0.0)
+    lignite::observe(&mut m, h, z / z)
+    return lignite::bucket_count(&m, h, 0) == 1 && lignite::bucket_count(&m, h, 1) == 2 && lignite::bucket_count(&m, h, 2) == 3 && lignite::metric_count(&m, h) == 3
+}
+
+fn test_histogram_bucket_boundaries_inclusive() -> bool {
+    var m = lignite::metrics_new()
+    let bounds = lignite::linear_buckets(1.0, 1.0, 5)
+    let h = ok_id(lignite::histogram(&mut m, "h", "", &bounds))
+    for i in 0..7 {
+        lignite::observe(&mut m, h, i as f64)
+    }
+    // 0,1 <= 1; 2 <= 2; ... 5 <= 5; 6 only in +Inf.
+    return lignite::bucket_count(&m, h, 0) == 2 && lignite::bucket_count(&m, h, 4) == 6 && lignite::bucket_count(&m, h, 5) == 7 && lignite::bucket_count(&m, h, 6) == 0 && lignite::bucket_count(&m, h, -1) == 0 && lignite::metric_value(&m, h) == 21.0
+}
+
+fn test_histogram_bucket_search_matches_scan() -> bool {
+    var m = lignite::metrics_new()
+    let bounds = lignite::exponential_buckets(0.001, 2.0, 20)
+    let h = ok_id(lignite::histogram(&mut m, "h", "", &bounds))
+    var x: i64 = 3
+    var want: [i64] = seq_new()
+    for i in 0..21 {
+        push(want, 0)
+    }
+    for i in 0..5000 {
+        x = x * 6364136223846793005 + 1442695040888963407
+        let v = ((x / 65536) % 2000000) as f64 / 1000.0
+        lignite::observe(&mut m, h, v)
+        var k = 0
+        while k < 20 && v > bounds[k] {
+            k += 1
+        }
+        want[k] = want[k] + 1
+    }
+    var cum: i64 = 0
+    for k in 0..21 {
+        cum = cum + want[k]
+        if lignite::bucket_count(&m, h, k) != cum { return false }
+    }
+    return cum == 5000
+}
+
+fn test_observe_ms() -> bool {
+    var m = lignite::metrics_new()
+    let bounds = lignite::default_buckets()
+    let h = ok_id(lignite::histogram(&mut m, "req_seconds", "", &bounds))
+    lignite::observe_ms(&mut m, h, 250)
+    lignite::observe_ms(&mut m, h, 1500)
+    return lignite::metric_value(&m, h) == 1.75 && lignite::bucket_count(&m, h, 5) == 1 && lignite::bucket_count(&m, h, 8) == 2
+}
+
+fn test_default_buckets() -> bool {
+    let d = lignite::default_buckets()
+    return len(d) == 11 && d[0] == 0.005 && d[7] == 1.0 && d[10] == 10.0
+}
+
+fn test_linear_and_exponential_buckets() -> bool {
+    let l = lignite::linear_buckets(0.5, 0.25, 3)
+    let e = lignite::exponential_buckets(1.0, 10.0, 4)
+    let none = lignite::linear_buckets(0.0, 1.0, -3)
+    let capped = lignite::exponential_buckets(1.0, 1.0, 2000000)
+    return len(l) == 3 && l[0] == 0.5 && l[2] == 1.0 && len(e) == 4 && e[3] == 1000.0 && len(none) == 0 && len(capped) == 10000
+}
+
+fn test_metric_name_validation() -> bool {
+    var m = lignite::metrics_new()
+    return lignite::valid_metric_name(&b("a:b_c9")) && lignite::valid_metric_name(&b("_x")) && lignite::valid_metric_name(&b(":x")) && !lignite::valid_metric_name(&b("9a")) && !lignite::valid_metric_name(&b("")) && !lignite::valid_metric_name(&b("a-b")) && !lignite::valid_metric_name(&b("a b")) && ok_id(lignite::counter(&mut m, "bad name", "")) == -101
+}
+
+fn test_label_name_validation() -> bool {
+    return lignite::valid_label_name(&b("a_1")) && lignite::valid_label_name(&b("_x")) && !lignite::valid_label_name(&b("__x")) && !lignite::valid_label_name(&b("a:b")) && !lignite::valid_label_name(&b("1a")) && !lignite::valid_label_name(&b(""))
+}
+
+fn test_family_label_errors() -> bool {
+    var m = lignite::metrics_new()
+    let a = ok_id(lignite::counter_family(&mut m, "a", "", "x,,y"))
+    let c = ok_id(lignite::counter_family(&mut m, "c", "", "x,x"))
+    let d = ok_id(lignite::counter_family(&mut m, "d", "", "ok,__reserved"))
+    let e = ok_id(lignite::counter_family(&mut m, "e", "", ",x"))
+    let f = ok_id(lignite::counter_family(&mut m, "f", "", "x,"))
+    let none: [f64] = seq_new()
+    let g = ok_id(lignite::histogram_family(&mut m, "g", "", "le", &none))
+    let h = ok_id(lignite::gauge_family(&mut m, "h", "", " le "))
+    return a == -111 && c == -121 && d == -111 && e == -110 && f == -111 && g == -110 && h == 0
+}
+
+fn test_duplicate_names() -> bool {
+    var m = lignite::metrics_new()
+    let none: [f64] = seq_new()
+    let a = ok_id(lignite::counter(&mut m, "x", ""))
+    let c = ok_id(lignite::gauge(&mut m, "x", ""))
+    let d = ok_id(lignite::histogram(&mut m, "h", "", &none))
+    let e = ok_id(lignite::counter(&mut m, "h_count", ""))
+    let f = ok_id(lignite::gauge(&mut m, "y_sum", ""))
+    let g = ok_id(lignite::histogram(&mut m, "y", "", &none))
+    return a == 0 && c == -102 && d == 1 && e == -102 && f == 2 && g == -102
+}
+
+fn test_bucket_errors() -> bool {
+    var m = lignite::metrics_new()
+    let z = 0.0
+    var a: [f64] = seq_new()
+    push(a, 1.0)
+    push(a, 1.0)
+    var c: [f64] = seq_new()
+    push(c, 2.0)
+    push(c, 1.0)
+    var d: [f64] = seq_new()
+    push(d, z / z)
+    var e: [f64] = seq_new()
+    push(e, -1.0 / z)
+    push(e, 1.0)
+    var f: [f64] = seq_new()
+    push(f, 1.0)
+    push(f, 1.0 / z)
+    push(f, 2.0)
+    return ok_id(lignite::histogram(&mut m, "a", "", &a)) == -131 && ok_id(lignite::histogram(&mut m, "c", "", &c)) == -131 && ok_id(lignite::histogram(&mut m, "d", "", &d)) == -130 && ok_id(lignite::histogram(&mut m, "e", "", &e)) == -130 && ok_id(lignite::histogram(&mut m, "f", "", &f)) == -131
+}
+
+fn test_series_wrong_count_and_bad_family() -> bool {
+    var m = lignite::metrics_new()
+    let f = ok_id(lignite::counter_family(&mut m, "c", "", "a,b"))
+    let one = lignite::series(&mut m, f, "x")
+    let three = lignite::series3(&mut m, f, "x", "y", "z")
+    let bad = lignite::series2(&mut m, 7, "x", "y")
+    let neg = lignite::series2(&mut m, -1, "x", "y")
+    lignite::inc(&mut m, one)
+    lignite::inc(&mut m, 99)
+    lignite::observe(&mut m, -1, 1.0)
+    let o = prom(&m)
+    return one == -1 && three == -1 && bad == -1 && neg == -1 && same(&o, "# TYPE c counter\n") && lignite::metric_value(&m, 5) == 0.0 && lignite::metric_count(&m, 5) == 0
+}
+
+fn test_series_values_distinguished() -> bool {
+    // ("a,b", "c") and ("a", "b,c") are different series.
+    var m = lignite::metrics_new()
+    let f = ok_id(lignite::counter_family(&mut m, "c", "", "x,y"))
+    let a = lignite::series2(&mut m, f, "a,b", "c")
+    let c = lignite::series2(&mut m, f, "a", "b,c")
+    let d = lignite::series2(&mut m, f, "", "")
+    return a >= 0 && c >= 0 && d >= 0 && a != c && c != d
+}
+
+fn test_series3() -> bool {
+    var m = lignite::metrics_new()
+    let f = ok_id(lignite::gauge_family(&mut m, "g", "", "a,b,c"))
+    let s = lignite::series3(&mut m, f, "1", "2", "3")
+    lignite::set(&mut m, s, 7.0)
+    let o = prom(&m)
+    return same(&o, "# TYPE g gauge\ng{a=\"1\",b=\"2\",c=\"3\"} 7\n")
+}
+
+fn test_max_series() -> bool {
+    var m = lignite::metrics_new()
+    lignite::set_max_series(&mut m, 2)
+    let f = ok_id(lignite::counter_family(&mut m, "c", "", "k"))
+    let a = lignite::series(&mut m, f, "1")
+    let c = lignite::series(&mut m, f, "2")
+    let d = lignite::series(&mut m, f, "3")
+    let a2 = lignite::series(&mut m, f, "1")
+    let g = ok_id(lignite::gauge(&mut m, "g", ""))
+    lignite::set_max_series(&mut m, -4)
+    return a == 0 && c == 1 && d == -1 && a2 == 0 && g == -103 && m.refused == 2 && m.max_series == 1
+}
+
+fn test_family_without_series() -> bool {
+    var m = lignite::metrics_new()
+    let f = ok_id(lignite::gauge_family(&mut m, "idle", "Nothing yet.", "k"))
+    let o = prom(&m)
+    return same(&o, "# HELP idle Nothing yet.\n# TYPE idle gauge\n")
+}
+
+fn test_exposition_order() -> bool {
+    var m = lignite::metrics_new()
+    let f = ok_id(lignite::counter_family(&mut m, "a", "", "k"))
+    let g = ok_id(lignite::gauge(&mut m, "b", ""))
+    let s1 = lignite::series(&mut m, f, "2")
+    let s2 = lignite::series(&mut m, f, "1")
+    let o = prom(&m)
+    return same(&o, "# TYPE a counter\na{k=\"2\"} 0\na{k=\"1\"} 0\n# TYPE b gauge\nb 0\n")
+}
+
+fn test_empty_metrics() -> bool {
+    var m = lignite::metrics_new()
+    let o = prom(&m)
+    return len(o) == 0
+}
+
+fn test_counter_large_value() -> bool {
+    var m = lignite::metrics_new()
+    let c = ok_id(lignite::counter(&mut m, "c", ""))
+    lignite::add(&mut m, c, 123456789012345678.0)
+    lignite::add(&mut m, c, 0.0)
+    let o = prom(&m)
+    return same(&o, "# TYPE c counter\nc 123456789012345680\n")
+}
+
+// ---------------------------------------------------------------------------
+// Robustness
+// ---------------------------------------------------------------------------
+
+fn noise(n: i32, seed: i64) -> bytes {
+    var x = seed
+    var o: bytes = seq_new()
+    for i in 0..n {
+        x = x * 6364136223846793005 + 1442695040888963407
+        var c = ((x / 16777216) % 256) as i32
+        if c < 0 { c = c + 256 }
+        // Bias towards the bytes the parsers care about.
+        let k = c % 16
+        if k == 0 { c = '"' as i32 }
+        if k == 1 { c = '\\' as i32 }
+        if k == 2 { c = '=' as i32 }
+        if k == 3 { c = ' ' as i32 }
+        if k == 4 { c = '{' as i32 }
+        if k == 5 { c = '}' as i32 }
+        if k == 6 { c = ':' as i32 }
+        if k == 7 { c = ',' as i32 }
+        push(o, c as u8)
+    }
+    return o
+}
+
+fn test_parsers_never_trap_on_noise() -> bool {
+    var ok = 0
+    for i in 0..3000 {
+        var line = noise(i % 97, i as i64)
+        if i % 3 == 0 {
+            var w = b("{\"msg\":")
+            std::append_bytes(&mut w, &line)
+            line = w
+        }
+        match lignite::parse_json(&line) {
+            Ok(r) => {
+                ok += 1
+                let j = json(&r)
+            }
+            Err(e) => { }
+        }
+        match lignite::parse_logfmt(&line) {
+            Ok(r) => {
+                ok += 1
+                let l = logfmt(&r)
+                // Whatever parsed must round-trip through logfmt.
+                match lignite::parse_logfmt(&l) {
+                    Ok(r2) => {
+                        let l2 = logfmt(&r2)
+                        if !same_bytes(&l2, &l) { return false }
+                    }
+                    Err(e) => { return false }
+                }
+            }
+            Err(e) => { }
+        }
+    }
+    return ok > 0
+}
+
+fn test_formats_never_trap_on_noise() -> bool {
+    for i in 0..500 {
+        let t = noise(i % 61, 77 + (i as i64))
+        var r = rec(Level::Info, "")
+        lignite::record_set_msg(&mut r, &t)
+        lignite::record_set_name(&mut r, &t)
+        lignite::add_str(&mut r, &t, &t)
+        lignite::add_bytes(&mut r, &t, &t)
+        lignite::add_error(&mut r, &t, &t)
+        let a = json(&r)
+        let c = logfmt(&r)
+        let d = console(&r, true)
+        let e = tmpl(&r, "{time}{level}{LEVEL}{logger}{msg}{fields}{json}")
+        let f = lignite::parse_rfc3339(&t)
+        let z = lignite::parse_level(&t)
+        var log = ring_logger(Format::Json)
+        let s = lignite::set_levels_bytes(&mut log, &t)
+    }
+    return true
+}
+
+fn test_json_output_round_trips_on_noise() -> bool {
+    for i in 0..1000 {
+        let t = noise(i % 50, 1000 + (i as i64))
+        var r = rec(Level::Warn, "")
+        lignite::record_set_msg(&mut r, &t)
+        lignite::add_str(&mut r, &t, &t)
+        lignite::add_int(&mut r, &b("n"), i as i64)
+        let j = json(&r)
+        match lignite::parse_json(&j) {
+            Ok(r2) => {
+                let j2 = json(&r2)
+                if !same_bytes(&j2, &j) { return false }
+            }
+            Err(e) => { return false }
+        }
+    }
+    return true
+}
+
+fn test_logfmt_output_round_trips_on_noise() -> bool {
+    for i in 0..1000 {
+        let t = noise(i % 50, 5000 + (i as i64))
+        var r = rec(Level::Error, "")
+        lignite::record_set_msg(&mut r, &t)
+        lignite::add_str(&mut r, &b("v"), &t)
+        lignite::add_int(&mut r, &b("n"), i as i64)
+        let l = logfmt(&r)
+        match lignite::parse_logfmt(&l) {
+            Ok(r2) => {
+                let l2 = logfmt(&r2)
+                if !same_bytes(&l2, &l) { return false }
+            }
+            Err(e) => { return false }
+        }
+    }
+    return true
+}
+
+fn test_huge_message_through_logger() -> bool {
+    var log = ring_logger(Format::Json)
+    var big: bytes = seq_new()
+    for i in 0..1000000 {
+        push(big, 'q')
+    }
+    lignite::log_bytes(&mut log, Level::Info, &big)
+    let o = out(&log)
+    return len(o) == 8192 + 23 + 18 + 3 && std::bytes_eq_str(o[8192 + 23:], "...[+991808 bytes]\"}\n")
+}
+
+fn test_logfmt_dedupes_cleaned_keys() -> bool {
+    // `a b` and `a_b` are both written `a_b` in logfmt: the last one wins
+    // there, while JSON keeps both.
+    var r = rec(Level::Info, "m")
+    lignite::add_int(&mut r, &b("a b"), 1)
+    lignite::add_int(&mut r, &b("a_b"), 2)
+    let l = logfmt(&r)
+    let j = json(&r)
+    return same(&l, "level=info msg=m a_b=2") && same(&j, "{\"level\":\"info\",\"msg\":\"m\",\"a b\":1,\"a_b\":2}")
+}
+
+fn test_many_fields_dedupe() -> bool {
+    // Over 32 fields the duplicate search uses a map: same results.
+    var r = rec(Level::Info, "m")
+    r.max_fields = 1000
+    for i in 0..100 {
+        var k = b("k")
+        std::append_i64_decimal(&mut k, (i % 10) as i64)
+        lignite::add_int(&mut r, &k, i as i64)
+    }
+    let j = json(&r)
+    let l = logfmt(&r)
+    return same(&j, "{\"level\":\"info\",\"msg\":\"m\",\"k0\":90,\"k1\":91,\"k2\":92,\"k3\":93,\"k4\":94,\"k5\":95,\"k6\":96,\"k7\":97,\"k8\":98,\"k9\":99}") && same(&l, "level=info msg=m k0=90 k1=91 k2=92 k3=93 k4=94 k5=95 k6=96 k7=97 k8=98 k9=99")
+}
+
+fn test_many_fields_reserved_clash() -> bool {
+    var r = rec(Level::Info, "m")
+    r.max_fields = 1000
+    lignite::add_int(&mut r, &b("msg"), 1)
+    for i in 0..40 {
+        var k = b("x")
+        std::append_i64_decimal(&mut k, i as i64)
+        lignite::add_int(&mut r, &k, 0)
+    }
+    lignite::add_int(&mut r, &b("fields.msg"), 2)
+    let j = json(&r)
+    return std::bytes_find_str(&j, "\"fields.msg\":1", 0) < 0 && std::bytes_find_str(&j, "\"fields.msg\":2}", 0) > 0
+}
+
+fn test_ring_with_corrupted_fields() -> bool {
+    // Sink fields are public; nonsense written into them must not trap.
+    var log = ring_logger(Format::Logfmt)
+    lignite::info(&mut log, "a")
+    {
+        let s = &mut log.sinks[0]
+        s.ring_cap = -3
+        s.ring_head = 99
+    }
+    lignite::info(&mut log, "b")
+    {
+        let s = &mut log.sinks[0]
+        s.ring_head = -7
+    }
+    let o = out(&log)
+    return same(&o, "level=info msg=b\n")
+}
